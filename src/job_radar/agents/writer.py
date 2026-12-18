@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from job_radar.agents.outbox import chat_hash, send_once
+from job_radar.telegram import application_callback
 
 WRITE_FOR = {"strong_apply", "apply"}
 
@@ -113,8 +114,10 @@ def writer_agent(
         buttons = {
             "inline_keyboard": [
                 [
-                    {"text": "✅ Applied", "callback_data": f"applyjob:{row['application_key']}"},
-                    {"text": "Skip", "callback_data": f"skipjob:{row['application_key']}"},
+                    {"text": "✅ Applied",
+                     "callback_data": application_callback("applyjob", row["application_key"])},
+                    {"text": "Skip",
+                     "callback_data": application_callback("skipjob", row["application_key"])},
                 ]
             ]
         }

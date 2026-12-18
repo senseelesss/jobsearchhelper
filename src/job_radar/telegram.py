@@ -1,5 +1,7 @@
+import hashlib
 import json
 import re
+import uuid
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -9,6 +11,8 @@ from typing import Any, Protocol
 from job_radar.storage import JobRepository
 
 TELEGRAM_MESSAGE_LIMIT = 4096
+# Webhook subscription: button callbacks plus owner commands (/status, /export).
+WEBHOOK_ALLOWED_UPDATES = ["callback_query", "message"]
 CARD_LIMIT = 3900
 RECOMMENDATION_ORDER = {"strong_apply": 0, "apply": 1, "review": 2}
 
@@ -96,16 +100,59 @@ class TelegramApiClient:
         result = self._call("getUpdates", payload, timeout=timeout + 5)
         return list(result)
 
+    def send_document(
+        self, chat_id: str, filename: str, content: bytes, caption: str = ""
+    ) -> int:
+        """Upload one file (multipart/form-data); Telegram bots accept up to 50 MB."""
+        boundary = uuid.uuid4().hex
+        fields = {"chat_id": str(chat_id), "caption": caption[:1000]}
+        body = b"".join(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+            f"{value}\r\n".encode()
+            for name, value in fields.items()
+        )
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:100] or "document"
+        body += (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; "
+            f"filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+        result = self._call(
+            "sendDocument", body, timeout=120,
+            content_type=f"multipart/form-data; boundary={boundary}",
+        )
+        return int(result["message_id"])
+
+    def set_webhook(
+        self, url: str, secret_token: str, allowed_updates: list[str],
+        drop_pending_updates: bool = False,
+    ) -> bool:
+        return bool(
+            self._call(
+                "setWebhook",
+                {
+                    "url": url,
+                    "secret_token": secret_token,
+                    "allowed_updates": allowed_updates,
+                    "drop_pending_updates": drop_pending_updates,
+                },
+                timeout=15,
+            )
+        )
+
+    def webhook_info(self) -> dict[str, Any]:
+        return dict(self._call("getWebhookInfo", {}, timeout=15))
+
     def _call(
         self,
         method: str,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | bytes,
         timeout: int = 30,
+        content_type: str = "application/json",
     ) -> Any:
         request = urllib.request.Request(
             f"{self._base_url}/{method}",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
+            data=payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
+            headers={"Content-Type": content_type},
             method="POST",
         )
         try:
@@ -307,11 +354,14 @@ def process_callback(
     if callback_chat_id != str(chat_id):
         transport.answer_callback(callback_id, "Ignored")
         return
-    direct = re.fullmatch(r"(applyjob|skipjob):((?:linkedin|karriere|indeed):[A-Za-z0-9_-]+)", data)
+    direct = re.fullmatch(r"(applyjob|skipjob):(#[a-f0-9]{20}|[a-z]+:[A-Za-z0-9._:-]+)", data)
     if direct:
         state = "applied" if direct.group(1) == "applyjob" else "skipped"
+        key = resolve_application_key(repository, direct.group(2))
         try:
-            repository.set_application(direct.group(2), state, f"telegram:{callback_id}", actor="telegram")
+            if key is None:
+                raise ValueError("Unknown vacancy ID")
+            repository.set_application(key, state, f"telegram:{callback_id}", actor="telegram")
             transport.answer_callback(callback_id, "Applied" if state == "applied" else "Skipped")
         except ValueError:
             transport.answer_callback(callback_id, "Vacancy unavailable")
@@ -369,6 +419,29 @@ def process_callback(
     transport.answer_callback(
         callback_id,
         f"{label}" if updated else "Vacancy unavailable",
+    )
+
+
+CALLBACK_DATA_LIMIT = 64  # Telegram rejects longer callback_data (bytes).
+
+
+def _key_digest(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:20]
+
+
+def application_callback(action: str, key: str) -> str:
+    """Callback data for Applied/Skip; long native IDs (ATS boards) are hashed."""
+    data = f"{action}:{key}"
+    if len(data.encode()) <= CALLBACK_DATA_LIMIT:
+        return data
+    return f"{action}:#{_key_digest(key)}"
+
+
+def resolve_application_key(repository: JobRepository, value: str) -> str | None:
+    if not value.startswith("#"):
+        return value
+    return next(
+        (key for key in repository.dedupe_keys() if _key_digest(key) == value[1:]), None
     )
 
 

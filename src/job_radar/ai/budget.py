@@ -128,3 +128,43 @@ def budgeted(
         input_cost_per_million=input_cost_per_million,
         output_cost_per_million=output_cost_per_million,
     )
+
+
+class StageTimeBudgetExceeded(AIBudgetExceeded):
+    """The serverless stage's time budget is spent; resume in a later invocation."""
+
+
+class DeadlineProvider:
+    """Refuse new paid calls once a monotonic deadline has passed.
+
+    Subclassing ``AIBudgetExceeded`` makes every agent stop calling the provider
+    without marking items failed, exactly as for the money budget.
+    """
+
+    def __init__(self, inner: Any, deadline: float, clock: Callable[[], float]) -> None:
+        self._inner = inner
+        self._deadline = deadline
+        self._clock = clock
+
+    @property
+    def inner(self) -> Any:
+        return self._inner
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        value = getattr(self._inner, name)
+        if name in GUARDED_METHODS and callable(value):
+            def call(*args: Any, **kwargs: Any) -> Any:
+                if self._clock() >= self._deadline:
+                    raise StageTimeBudgetExceeded("Stage time budget reached; continue later")
+                return value(*args, **kwargs)
+
+            return call
+        return value
+
+
+def with_deadline(provider: Any, deadline: float | None, clock: Callable[[], float]) -> Any:
+    if provider is None or deadline is None:
+        return provider
+    return DeadlineProvider(provider, deadline, clock)

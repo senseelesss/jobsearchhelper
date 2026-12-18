@@ -13,7 +13,7 @@ from job_radar.errors import error_label
 from job_radar.exporting import semantic_groups
 from job_radar.ingestion import ingest_observations
 from job_radar.parsers import parse_email
-from job_radar.runner import RunLock, run_lock_path
+from job_radar.locks import CLI_LEASE_SECONDS, pipeline_lock
 from job_radar.screening import load_rules
 from job_radar.storage import JobRepository
 from job_radar.work_hours import assess_hours
@@ -84,22 +84,57 @@ def _write_json(path, value):
     temporary.replace(path)
 
 
-def _deliver(repository, report, rows, telegram, chat_id, day, output):
+# More sources than this are summarized by status instead of one line each.
+SOURCE_LINES_LIMIT = 12
+
+
+def source_summary(sources) -> str:
+    """One line per source, or status counts plus failing names for long lists."""
+    if len(sources) <= SOURCE_LINES_LIMIT:
+        return "\n".join(f"{x['name']}: {x['status']} ({x['jobs']})" for x in sources)
+    counts: dict[str, int] = {}
+    for source in sources:
+        counts[source["status"]] = counts.get(source["status"], 0) + 1
+    jobs = sum(int(source.get("jobs") or 0) for source in sources)
+    text = f"Sources: {len(sources)} · jobs seen: {jobs} · " + ", ".join(
+        f"{status} {count}" for status, count in sorted(counts.items())
+    )
+    failing = [
+        source["name"]
+        for source in sources
+        if source["status"] not in {"success", "empty", "partial"}
+    ]
+    if failing:
+        text += "\nNeeds attention: " + ", ".join(failing[:10])
+        if len(failing) > 10:
+            text += f" (+{len(failing) - 10} more)"
+    return text
+
+
+def chat_digest_hash(chat_id: str) -> str:
+    return hashlib.sha256(chat_id.encode()).hexdigest()[:16]
+
+
+def _deliver(
+    repository, report, rows, telegram, chat_id, day, output, *,
+    window=None, skip_if_empty=False, extra_lines=(),
+):
     from job_radar.telegram import TelegramRejectedRequest
 
-    chat_hash = hashlib.sha256(chat_id.encode()).hexdigest()[:16]
+    window = window or day
+    chat_hash = chat_digest_hash(chat_id)
     report["unknown_deliveries"] = repository.unknown_daily_notifications(chat_hash)
     if report["unknown_deliveries"]:
         report["errors"].append("Unresolved Telegram delivery; inspect outbox before recovery")
     candidates = [row for row in rows if not _already_alerted(repository, row, chat_hash)]
     report["newly_relevant"] = len(candidates)
     text = (
-        f"Job Radar · {day}\nNew source listings: {report['inserted']} · "
+        f"Job Radar · {window}\nNew source listings: {report['inserted']} · "
         f"shortlisted: {report['shortlisted']} · not alerted: {len(candidates)}\n"
         f"Scored: {report['scoring']['scored']} · failed: {report['scoring']['failed']}\n"
         f"Estimated API cost: ${report['estimated_cost_usd']:.6f}\n"
     )
-    text += "\n".join(f"{x['name']}: {x['status']} ({x['jobs']})" for x in report["sources"])
+    text += source_summary(report["sources"])
     if report["errors"]:
         text += "\nPartial results: " + "; ".join(report["errors"])
     else:
@@ -108,6 +143,8 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
         text += "\nRule-based shortlist; AI scoring disabled."
     # Bound the preamble too; errors never contain raw external response bodies.
     text = text[:1800]
+    for line in extra_lines:
+        text += "\n" + line
     buttons, selected = [], []
     for row in candidates[:8]:
         score = row.get("match_score")
@@ -127,21 +164,30 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
             break
         text += line
         selected.append(row)
+        from job_radar.telegram import application_callback
+
         buttons.append(
             [
                 {
                     "text": f"Applied: {row['title'][:25]}",
-                    "callback_data": f"applyjob:{row['application_key']}",
+                    "callback_data": application_callback("applyjob", row["application_key"]),
                 },
-                {"text": "Skip", "callback_data": f"skipjob:{row['application_key']}"},
+                {
+                    "text": "Skip",
+                    "callback_data": application_callback("skipjob", row["application_key"]),
+                },
             ]
         )
+    output.mkdir(parents=True, exist_ok=True)
     (output / "telegram-preview.txt").write_text(text)
     report["preview_items"] = len(selected)
     report["alert_items"] = 0
     if telegram is None:
         return
-    key = f"daily:{day}:{chat_hash}"
+    if skip_if_empty and not selected:
+        report["telegram"] = "nothing_new"
+        return
+    key = f"daily:{window}:{chat_hash}"
     # Reserve item identities and the immutable payload atomically before any remote call.
     repository.reserve_notification(
         key,
@@ -182,6 +228,109 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
     except Exception:
         report["errors"].append("Telegram delivery unknown; inspect before recovery")
         report["telegram"] = "unknown"
+
+
+def collect_emails(repository, fetch_emails, budget_seconds=120, clock=time.monotonic):
+    """Parse and store alert emails until the iterator ends or the budget is spent."""
+    result = {
+        "emails": 0, "inserted": 0, "changed": 0, "unchanged": 0, "errors": [],
+        "budget_stopped": False, "invalid_grant": False,
+    }
+    started = clock()
+    try:
+        for message in fetch_emails():
+            try:
+                jobs = [
+                    replace(
+                        job,
+                        connector="gmail",
+                        observed_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    for job in parse_email(message)
+                ]
+                stored = repository.upsert_detailed(jobs)
+                for job in jobs:
+                    repository.record_observation(job)
+                for key in ("inserted", "changed", "unchanged"):
+                    result[key] += getattr(stored, key)
+                result["emails"] += 1
+            except Exception as error:
+                result["errors"].append(f"Email parse: {error_label(error)}")
+            if clock() - started >= budget_seconds:
+                result["errors"].append("Email time budget reached; remaining alerts deferred")
+                result["budget_stopped"] = True
+                break
+    except Exception as error:
+        if "invalid_grant" in str(error):
+            result["invalid_grant"] = True
+            reason = "reauthorize Gmail (invalid_grant)"
+        else:
+            reason = error_label(error)
+        result["errors"].append(f"Email: {reason}")
+    return result
+
+
+def collect_source(repository, search, collect):
+    """Collect one saved search or board; never raises."""
+    try:
+        batch = collect(search.url)
+        stored = ingest_observations(repository, batch.jobs)
+        reason = (
+            ""
+            if batch.status in {"success", "empty"}
+            else f"{search.name}: {batch.status} ({batch.stop_reason})"
+        )
+        return {
+            "name": search.name, "status": batch.status, "jobs": len(batch.jobs),
+            "pages": batch.pages_fetched, "stop": batch.stop_reason, "error": reason,
+            "inserted": stored.inserted, "changed": stored.changed,
+            "unchanged": stored.unchanged,
+        }
+    except Exception as error:
+        return {
+            "name": search.name, "status": "failed", "jobs": 0,
+            "error": f"{search.name}: {error_label(error)}",
+            "inserted": 0, "changed": 0, "unchanged": 0,
+        }
+
+
+def rescreen(repository):
+    """Screen rows with outdated rules or a (possibly new) description."""
+    rules = load_rules()
+    keys = [
+        row["dedupe_key"]
+        for row in repository.all()
+        if row["screening_rules_version"] != rules["version"] or row["description"]
+    ]
+    return repository.screen_keys(keys)
+
+
+def shortlist_rows(rows, score_limit):
+    """Reviewable rows for the digest; with scoring, only successful good scores."""
+    eligible = [row for row in rows if _reviewable(row)]
+    shortlisted = [
+        row
+        for row in eligible
+        if not score_limit
+        or (
+            row.get("score_status") == "success"
+            and (
+                row.get("recommendation") in {"strong_apply", "apply"}
+                or (
+                    row.get("recommendation") == "review"
+                    and (row.get("match_score") or 0) >= 50
+                )
+            )
+        )
+    ]
+    shortlisted.sort(
+        key=lambda row: (
+            row["hours_status"] == "unknown",
+            -(row.get("match_score") or 0),
+            row["dedupe_key"],
+        )
+    )
+    return eligible, shortlisted
 
 
 def _triage_stage(
@@ -284,8 +433,8 @@ def daily_cycle(
     }
     output.mkdir(parents=True, exist_ok=True)
     with (
-        RunLock(run_lock_path(database)),
         JobRepository(database) as repository,
+        pipeline_lock(repository, ttl_seconds=CLI_LEASE_SECONDS),
     ):
         # The shared lock proves no other pipeline run is active on this database.
         repository.interrupt_stale_runs()
@@ -321,39 +470,10 @@ def daily_cycle(
                     report["errors"].append(f"Excel import: {error_label(error)}")
             if fetch_emails:
                 progress("Reading email alerts...")
-                email_errors = []
-                email_started = time.monotonic()
-                try:
-                    for message in fetch_emails():
-                        try:
-                            jobs = [
-                                replace(
-                                    job,
-                                    connector="gmail",
-                                    observed_at=datetime.now(timezone.utc).isoformat(),
-                                )
-                                for job in parse_email(message)
-                            ]
-                            result = repository.upsert_detailed(jobs)
-                            for job in jobs:
-                                repository.record_observation(job)
-                            for key in ("inserted", "changed", "unchanged"):
-                                report[key] += getattr(result, key)
-                            report["emails"] += 1
-                        except Exception as error:
-                            email_errors.append(f"Email parse: {error_label(error)}")
-                        if time.monotonic() - email_started >= email_budget_seconds:
-                            email_errors.append(
-                                "Email time budget reached; remaining alerts deferred"
-                            )
-                            break
-                except Exception as error:
-                    reason = (
-                        "reauthorize Gmail (invalid_grant)"
-                        if "invalid_grant" in str(error)
-                        else error_label(error)
-                    )
-                    email_errors.append(f"Email: {reason}")
+                email = collect_emails(repository, fetch_emails, email_budget_seconds)
+                email_errors = email["errors"]
+                for key in ("inserted", "changed", "unchanged", "emails"):
+                    report[key] += email[key]
                 report["errors"].extend(email_errors)
                 report["sources"].append(
                     {
@@ -372,50 +492,30 @@ def daily_cycle(
                 )
             for search in searches:
                 progress(f"Collecting {search.name}...")
-                try:
-                    batch = collect(search.url)
-                    result = ingest_observations(repository, batch.jobs)
-                    for key in ("inserted", "changed", "unchanged"):
-                        report[key] += getattr(result, key)
+                outcome = collect_source(repository, search, collect)
+                for key in ("inserted", "changed", "unchanged"):
+                    report[key] += outcome[key]
+                if "pages" in outcome:
                     report["sources"].append(
-                        {
-                            "name": search.name,
-                            "status": batch.status,
-                            "jobs": len(batch.jobs),
-                            "pages": batch.pages_fetched,
-                            "stop": batch.stop_reason,
-                        }
+                        {key: outcome[key] for key in ("name", "status", "jobs", "pages", "stop")}
                     )
                     progress(
-                        f"{search.name}: {batch.status}, {len(batch.jobs)} jobs, {batch.pages_fetched} pages"
+                        f"{search.name}: {outcome['status']}, {outcome['jobs']} jobs, "
+                        f"{outcome['pages']} pages"
                     )
-                    reason = (
-                        ""
-                        if batch.status in {"success", "empty"}
-                        else f"{search.name}: {batch.status} ({batch.stop_reason})"
-                    )
-                    if reason:
-                        report["errors"].append(reason)
-                    repository.record_run_stage(
-                        run_id,
-                        search.name,
-                        status=batch.status,
-                        item_count=len(batch.jobs),
-                        error=reason,
-                    )
-                except Exception as error:
-                    reason = f"{search.name}: {error_label(error)}"
-                    report["errors"].append(reason)
+                else:
                     report["sources"].append({"name": search.name, "status": "failed", "jobs": 0})
-                    repository.record_run_stage(run_id, search.name, status="failed", error=reason)
+                if outcome["error"]:
+                    report["errors"].append(outcome["error"])
+                repository.record_run_stage(
+                    run_id,
+                    search.name,
+                    status=outcome["status"],
+                    item_count=outcome["jobs"],
+                    error=outcome["error"],
+                )
             progress("Screening vacancies and preparing review files...")
-            rules = load_rules()
-            keys = [
-                row["dedupe_key"]
-                for row in repository.all()
-                if row["screening_rules_version"] != rules["version"] or row["description"]
-            ]
-            report["screening"] = repository.screen_keys(keys)
+            report["screening"] = rescreen(repository)
             profile_hash = None
             if profile is not None:
                 from job_radar.candidate import candidate_profile_hash
@@ -499,31 +599,8 @@ def daily_cycle(
                 report["errors"].append(f"Excel export: {error_label(error)}")
         except Exception as error:
             report["errors"].append(f"Daily cycle: {error_label(error)}")
-        eligible = [row for row in rows if _reviewable(row)]
+        eligible, shortlisted = shortlist_rows(rows, score_limit)
         report["review_count"] = len(eligible)
-        # With scoring enabled, failed/unscored/skip roles remain in Excel, not alerts.
-        shortlisted = [
-            row
-            for row in eligible
-            if not score_limit
-            or (
-                row.get("score_status") == "success"
-                and (
-                    row.get("recommendation") in {"strong_apply", "apply"}
-                    or (
-                        row.get("recommendation") == "review"
-                        and (row.get("match_score") or 0) >= 50
-                    )
-                )
-            )
-        ]
-        shortlisted.sort(
-            key=lambda row: (
-                row["hours_status"] == "unknown",
-                -(row.get("match_score") or 0),
-                row["dedupe_key"],
-            )
-        )
         report["shortlisted"] = len(shortlisted)
         try:
             _deliver(repository, report, shortlisted, telegram, chat_id, day, output)

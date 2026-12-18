@@ -31,6 +31,12 @@ class Settings:
     # Hard daily AI spend limit across daily/crew agents; None = no extra limit.
     ai_daily_budget_usd: float | None = None
     database_url: str = ""
+    # Serverless (Vercel) operation; secrets come only from the environment.
+    gmail_token_json: str = ""
+    cron_secret: str = ""
+    telegram_webhook_secret: str = ""
+    export_signing_key: str = ""
+    public_base_url: str = ""
 
     @property
     def database(self) -> Path | str:
@@ -83,6 +89,11 @@ class Settings:
             openai_max_input_bytes=int(os.getenv("OPENAI_MAX_INPUT_BYTES", "48000")),
             openai_base_url=os.getenv("OPENAI_BASE_URL", "").strip(),
             ai_daily_budget_usd=_optional_float(os.getenv("AI_DAILY_BUDGET_USD", "")),
+            gmail_token_json=os.getenv("GMAIL_TOKEN_JSON", "").strip(),
+            cron_secret=os.getenv("CRON_SECRET", "").strip(),
+            telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
+            export_signing_key=os.getenv("EXPORT_SIGNING_KEY", "").strip(),
+            public_base_url=os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/"),
         )
 
 

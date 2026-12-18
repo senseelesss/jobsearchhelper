@@ -1,4 +1,5 @@
 import base64
+import json
 from email import policy
 from email.message import Message
 from email.parser import BytesParser
@@ -45,6 +46,67 @@ def _credentials(credentials_path: Path, token_path: Path, *, interactive=True) 
     token_path.write_text(credentials.to_json(), encoding="utf-8")
     token_path.chmod(0o600)
     return credentials
+
+
+class GmailAuthError(RuntimeError):
+    """Unattended Gmail access is impossible until the owner re-authorizes."""
+
+
+TOKEN_FIELDS = ("refresh_token", "client_id", "client_secret")
+
+
+def credentials_from_token_json(token_json: str) -> Credentials:
+    """Authorized-user credentials from an env value; refreshes, never prompts or writes."""
+    from google.auth.exceptions import RefreshError
+
+    try:
+        info = json.loads(token_json)
+    except json.JSONDecodeError:
+        raise GmailAuthError("GMAIL_TOKEN_JSON is not valid JSON") from None
+    if not isinstance(info, dict) or not all(info.get(key) for key in TOKEN_FIELDS):
+        raise GmailAuthError(
+            "GMAIL_TOKEN_JSON needs refresh_token, client_id and client_secret; "
+            "run job-radar gmail-token-export locally"
+        )
+    credentials = Credentials.from_authorized_user_info(info, SCOPES)
+    try:
+        credentials.refresh(BoundedRefreshRequest())
+    except RefreshError as error:
+        if "invalid_grant" in str(error):
+            raise GmailAuthError(
+                "Gmail authorization expired or was revoked (invalid_grant); re-authorize "
+                "locally with backfill and update GMAIL_TOKEN_JSON"
+            ) from None
+        raise GmailAuthError("Gmail token refresh failed") from None
+    return credentials
+
+
+def gmail_service_from_token_json(token_json: str) -> Any:
+    return build(
+        "gmail",
+        "v1",
+        http=AuthorizedHttp(
+            credentials_from_token_json(token_json), http=httplib2.Http(timeout=20)
+        ),
+        cache_discovery=False,
+    )
+
+
+def export_token_json(token_path: Path) -> str:
+    """Minimal authorized-user JSON (no access token) for the GMAIL_TOKEN_JSON env var."""
+    info = json.loads(token_path.read_text(encoding="utf-8"))
+    missing = [key for key in TOKEN_FIELDS if not info.get(key)]
+    if missing:
+        raise ValueError(f"Token file lacks {', '.join(missing)}; re-authorize with backfill")
+    value = {
+        "type": "authorized_user",
+        "refresh_token": info["refresh_token"],
+        "client_id": info["client_id"],
+        "client_secret": info["client_secret"],
+        "token_uri": info.get("token_uri") or "https://oauth2.googleapis.com/token",
+        "scopes": info.get("scopes") or SCOPES,
+    }
+    return json.dumps(value, separators=(",", ":"))
 
 
 def gmail_service(credentials_path: Path, token_path: Path, *, interactive=True) -> Any:
