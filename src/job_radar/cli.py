@@ -49,8 +49,12 @@ def _config_document(kind: str, path: Path):
             raise ValueError("Candidate profile must be a non-empty YAML object")
     elif kind == "searches":
         parse_searches(value)
-    elif not isinstance(value, (dict, list)) or not value:
-        raise ValueError("Company watchlist must be a non-empty YAML object or list")
+    else:
+        from job_radar.companies import parse_companies
+
+        if not isinstance(value, dict):
+            raise ValueError("Expected a YAML mapping with a companies list")
+        parse_companies(value, include_disabled=True)
     return value
 
 
@@ -203,7 +207,13 @@ def _daily(args, settings):
         searches = []
         initial_errors.append(f"Search configuration: {error_label(error)}")
     client = PlaywrightClient() if args.transport == "playwright" else HttpClient(15, 2, 1)
+    boards = _load_boards(Path(args.companies), initial_errors, _database(args, settings))
+    board_client = HttpClient(15, 1, 1)  # Official JSON/XML APIs never need a browser.
+    boards_by_url = {board.url: board.company for board in boards}
     def collector(url):
+        if url in boards_by_url:
+            from job_radar.sources.ats import collect_board
+            return collect_board(board_client, boards_by_url[url])
         return collect_search(client, url, limit=args.limit, max_pages=args.pages, details=args.details)
     def email_fetcher():
         from job_radar.gmail import gmail_service, fetch_messages
@@ -213,11 +223,18 @@ def _daily(args, settings):
         return fetch_messages(service, "newer_than:10d (from:jobalerts-noreply@linkedin.com OR from:donotreply@jobalert.indeed.com)", limit=args.email_limit)
     provider = None
     profile = None
-    if args.score_limit:
+    if args.score_limit or args.triage_limit:
         from job_radar.ai import OpenAIProvider
         try:
-            profile = _profile(settings, _database(args, settings))
-            if not any(profile.get(key) for key in ("experience", "projects", "education")):
+            try:
+                profile = _profile(settings, _database(args, settings))
+            except FileNotFoundError:
+                if args.score_limit:
+                    raise
+                profile = {}  # Triage alone falls back to the AGENTS.md target profile.
+            if args.score_limit and not any(
+                profile.get(key) for key in ("experience", "projects", "education")
+            ):
                 raise ValueError("Fill the private candidate profile before scoring")
             if settings.openai_api_key:
                 provider = OpenAIProvider(
@@ -226,13 +243,14 @@ def _daily(args, settings):
                     max_retries=settings.openai_max_retries,
                     max_output_tokens=settings.openai_max_output_tokens,
                     max_input_bytes=settings.openai_max_input_bytes,
+                    base_url=settings.openai_base_url or None,
                 )
         except Exception as error:
             initial_errors.append(f"Scoring configuration: {error_label(error)}")
     if args.telegram and (not settings.telegram_bot_token or not settings.telegram_chat_id):
         initial_errors.append("Telegram configuration missing; run telegram-connect")
     result = daily_cycle(
-        _database(args, settings), searches, collector,
+        _database(args, settings), [*searches, *boards], collector,
         fetch_emails=None if args.no_email else email_fetcher,
         provider=provider, profile=profile, score_limit=args.score_limit,
         telegram=TelegramApiClient(settings.telegram_bot_token)
@@ -244,9 +262,64 @@ def _daily(args, settings):
         on_progress=lambda message: print(message, flush=True),
         initial_errors=initial_errors,
         score_retry_failed=args.score_retry_failed,
+        triage_limit=args.triage_limit,
+        triage_max_cost_usd=args.triage_max_cost,
+        ai_daily_budget_usd=settings.ai_daily_budget_usd,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] != "success":
+        raise SystemExit(1)
+
+
+def _load_boards(path, initial_errors, database=None):
+    """Company boards for daily; no watchlist file or stored config means no boards."""
+    from job_radar.companies import board_sources, load_companies
+    from job_radar.errors import error_label
+    try:
+        if path.exists():
+            return board_sources(load_companies(path))
+        if database is None:
+            return []
+        with JobRepository(database) as repository:
+            if repository.get_config("companies") is None:
+                return []
+            return board_sources(load_companies(path, repository=repository))
+    except Exception as error:
+        initial_errors.append(f"Company configuration: {error_label(error)}")
+        return []
+
+
+def _config_file(path: Path, database: Path | str) -> Path | None:
+    """Agent-edited config: the local file, or None to use the database copy.
+
+    On Postgres without a local file the database is authoritative, so agents must
+    not create a file that would shadow it.
+    """
+    return None if isinstance(database, str) and not path.exists() else path
+
+
+def _ats_verify(args):
+    from job_radar.companies import Company
+    from job_radar.http import HttpClient
+    from job_radar.sources.ats import verify_board
+    board = Company(args.name or args.slug, args.ats, args.slug, True, args.instance or "")
+    result = verify_board(HttpClient(15, 1, 1), board)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"ATS {result['board']}: status={result['status']}; "
+            f"postings={result['total_postings']}; "
+            f"vienna_austria_remote_or_unknown={result['relevant_postings']}; "
+            f"full_descriptions={result['with_full_description']}"
+        )
+        for title in result["sample_titles"]:
+            print(f"  - {title}")
+        for warning in result["warnings"]:
+            print(f"  note: {warning}")
+        if result["error"]:
+            print(f"  error: {result['error']}")
+    if not result["ok"]:
         raise SystemExit(1)
 
 
@@ -266,6 +339,7 @@ def _ai_provider(settings, errors, database=None):
             max_retries=settings.openai_max_retries,
             max_output_tokens=settings.openai_max_output_tokens,
             max_input_bytes=settings.openai_max_input_bytes,
+            base_url=settings.openai_base_url or None,
         )
         return provider, profile
     except Exception as error:
@@ -297,13 +371,22 @@ def _crew(args, settings):
         service = gmail_service(settings.credentials_path, settings.token_path, interactive=False)
         return fetch_messages(service, gmail_query(args.inbox_days), limit=args.inbox_limit)
 
+    verifier = None
+    if provider is not None:
+        from job_radar.agents.scout import default_board_verifier
+
+        verifier = default_board_verifier()
+
     report = run_crew(
         database, provider=provider, profile=profile, telegram=telegram,
         chat_id=settings.telegram_chat_id, fetch_replies=None if args.no_inbox else replies,
-        searches_path=Path(args.searches), output=Path(args.output),
+        searches_path=_config_file(Path(args.searches), database), output=Path(args.output),
         writer_limit=args.writer_limit, writer_min_score=args.writer_min_score,
         inbox_limit=args.inbox_limit, coach_force=args.coach_now,
         coach_auto_add=args.coach_auto_add,
+        companies_path=_config_file(Path(args.companies), database), verify_board=verifier,
+        scout_force=args.scout_now, scout_auto_add=args.scout_auto_add,
+        scout_max_new=args.scout_max_new, ai_daily_budget_usd=settings.ai_daily_budget_usd,
         input_cost_per_million=settings.openai_input_cost_per_million,
         output_cost_per_million=settings.openai_output_cost_per_million,
         on_progress=lambda message: print(message, flush=True),
@@ -535,6 +618,7 @@ def _score(args: argparse.Namespace, settings: Settings) -> None:
             OpenAIProvider(
                 api_key=settings.openai_api_key,
                 model=settings.openai_model,
+                base_url=settings.openai_base_url or None,
             ),
             profile,
             only=None if args.all_active else args.only,
@@ -578,6 +662,7 @@ def _draft(args: argparse.Namespace, settings: Settings) -> None:
             OpenAIProvider(
                 api_key=settings.openai_api_key,
                 model=settings.openai_model,
+                base_url=settings.openai_base_url or None,
             ),
             _profile(settings),
             recommendations=recommendations,
@@ -804,7 +889,10 @@ def _run(args: argparse.Namespace, settings: Settings) -> None:
         return fetch_messages(service, query)
 
     provider = (
-        OpenAIProvider(settings.openai_api_key, settings.openai_model)
+        OpenAIProvider(
+            settings.openai_api_key, settings.openai_model,
+            base_url=settings.openai_base_url or None,
+        )
         if settings.openai_api_key and not args.dry_run
         else None
     )
@@ -895,9 +983,22 @@ def parser() -> argparse.ArgumentParser:
     daily.add_argument("--score-limit", type=int, choices=range(26), default=0, metavar="0..25")
     daily.add_argument("--score-retry-failed", action="store_true",
                        help="Retry failed scores only; same paid-call limit applies")
+    daily.add_argument("--triage-limit", type=int, choices=range(51), default=0, metavar="0..50",
+                       help="AI triage of at most N review vacancies with full descriptions")
+    daily.add_argument("--triage-max-cost", type=float, default=0.05,
+                       help="Per-run triage cost cap in USD (default 0.05)")
     daily.add_argument("--telegram", action="store_true", help="Send a daily digest to the configured chat")
     daily.add_argument("--import-xlsx", help="Import explicit status edits before collection")
-    crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach")
+    daily.add_argument("--companies", default="data/companies.yaml",
+                       help="Company ATS board watchlist; a missing file means no boards")
+    ats_verify = commands.add_parser("ats-verify", help="Probe one company ATS job board")
+    ats_verify.add_argument("--ats", required=True, choices=(
+        "greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "personio"))
+    ats_verify.add_argument("--slug", required=True)
+    ats_verify.add_argument("--instance", choices=("eu",), help="Lever EU instance")
+    ats_verify.add_argument("--name", help="Display name (default: slug)")
+    ats_verify.add_argument("--json", action="store_true", help="Print the full JSON summary")
+    crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach, scout")
     crew.add_argument("--database", help=DATABASE_HELP)
     crew.add_argument("--searches", default="data/searches.yaml")
     crew.add_argument("--output", default="outputs/daily")
@@ -912,6 +1013,13 @@ def parser() -> argparse.ArgumentParser:
     crew.add_argument("--coach-now", action="store_true", help="Run the weekly coach now")
     crew.add_argument("--coach-auto-add", action="store_true",
                       help="Let the coach add suggested searches to the searches file")
+    crew.add_argument("--companies", default="data/companies.yaml",
+                      help="Company ATS watchlist the scout may extend")
+    crew.add_argument("--scout-now", action="store_true", help="Run the weekly scout now")
+    crew.add_argument("--scout-auto-add", action="store_true",
+                      help="Let the scout append verified boards to the companies file")
+    crew.add_argument("--scout-max-new", type=int, choices=range(1, 11), default=5,
+                      metavar="1..10")
     crew.add_argument("--telegram", action="store_true")
     application = commands.add_parser("application-set")
     application.add_argument("key")
@@ -1012,6 +1120,8 @@ def main() -> None:
         _config_show(args, settings)
     elif args.command == "scrape":
         _scrape(args)
+    elif args.command == "ats-verify":
+        _ats_verify(args)
     elif args.command == "backfill":
         _backfill(args, settings)
     elif args.command == "export":

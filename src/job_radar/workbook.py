@@ -54,6 +54,9 @@ def export_workbook(rows, output: Path):
         ("Зайнятість (окремо від AI)", "hours_status", 26),
         ("Дані про години", "hours_evidence", 30),
         ("Стан AI", "score_status", 18),
+        ("AI triage", "triage_verdict", 16),
+        ("Причина triage", "triage_reason", 50),
+        ("Підсумковий відбір", "effective_status", 20),
     ]
     for index, (label, _, width) in enumerate(columns, 1):
         sheet.cell(5, index, label)

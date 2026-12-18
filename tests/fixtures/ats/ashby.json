@@ -1,0 +1,55 @@
+{
+  "apiVersion": "1",
+  "jobs": [
+    {
+      "id": "a5b6c7d8-0000-4000-8000-00000000000a",
+      "title": "Junior AI Automation Engineer",
+      "location": "Berlin",
+      "secondaryLocations": [{"location": "Vienna", "address": {"addressLocality": "Vienna", "addressCountry": "Austria"}}],
+      "department": "Engineering",
+      "team": "Automation",
+      "employmentType": "FullTime",
+      "isListed": true,
+      "isRemote": false,
+      "workplaceType": "Hybrid",
+      "publishedAt": "2026-12-05T10:00:00.000+00:00",
+      "jobUrl": "https://jobs.ashbyhq.com/examplelabs/a5b6c7d8-0000-4000-8000-00000000000a?utm_source=board",
+      "applyUrl": "https://jobs.ashbyhq.com/examplelabs/a5b6c7d8-0000-4000-8000-00000000000a/application",
+      "descriptionHtml": "<p>Automate internal processes with LLMs.</p><p><strong>Stack:</strong> Python, APIs</p>",
+      "descriptionPlain": "Automate internal processes with LLMs. Stack: Python, APIs",
+      "address": {"postalAddress": {"addressLocality": "Berlin", "addressCountry": "Germany"}}
+    },
+    {
+      "id": "a5b6c7d8-0000-4000-8000-00000000000b",
+      "title": "Integration Engineer",
+      "location": "Remote",
+      "secondaryLocations": [],
+      "department": "Engineering",
+      "isListed": true,
+      "isRemote": true,
+      "workplaceType": "Remote",
+      "publishedAt": "2026-12-06T10:00:00.000+00:00",
+      "jobUrl": "https://jobs.ashbyhq.com/examplelabs/a5b6c7d8-0000-4000-8000-00000000000b",
+      "descriptionPlain": "Connect systems.\n\nRemote within Europe."
+    },
+    {
+      "id": "a5b6c7d8-0000-4000-8000-00000000000c",
+      "title": "Field Sales Representative",
+      "location": "Paris",
+      "isListed": true,
+      "isRemote": false,
+      "workplaceType": "OnSite",
+      "jobUrl": "https://jobs.ashbyhq.com/examplelabs/a5b6c7d8-0000-4000-8000-00000000000c",
+      "descriptionPlain": "Visit customers.",
+      "address": {"postalAddress": {"addressLocality": "Paris", "addressCountry": "France"}}
+    },
+    {
+      "id": "a5b6c7d8-0000-4000-8000-00000000000d",
+      "title": "Hidden Draft Role",
+      "location": "Vienna",
+      "isListed": false,
+      "jobUrl": "https://jobs.ashbyhq.com/examplelabs/a5b6c7d8-0000-4000-8000-00000000000d",
+      "descriptionPlain": "Not public."
+    }
+  ]
+}

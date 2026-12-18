@@ -11,7 +11,7 @@ def load_candidate_profile(path: Path, repository=None) -> dict[str, Any]:
     if repository is not None and not path.exists():
         value = repository.config_value("profile")
         if value is None:
-            raise ValueError(
+            raise FileNotFoundError(
                 "No candidate profile file and no profile in the database; run config-push"
             )
     else:

@@ -25,10 +25,16 @@ def ingest_observations(repository, observations):
     result = repository.upsert_detailed(jobs)
     for job in jobs:
         repository.record_observation(job)
+    # One snapshot per batch: board APIs deliver hundreds of described listings at once.
+    current = (
+        {row["dedupe_key"]: row for row in repository.all()}
+        if any(item.fetch_status for item in observations)
+        else {}
+    )
     for item in observations:
         if not item.fetch_status:
             continue
-        old = next(row for row in repository.all() if row["dedupe_key"] == item.dedupe_key)
+        old = current[item.dedupe_key]
         prior = previous.get(item.dedupe_key, old)
         if item.fetch_status in {"failed", "blocked", "empty"} and prior["description"]:
             fields = (
@@ -45,6 +51,7 @@ def ingest_observations(repository, observations):
             values = {key: prior[key] for key in fields}
             values["fetch_error"] = f"Refresh failed: {item.fetch_status}"
             repository.update_enrichment(item.dedupe_key, values)
+            current[item.dedupe_key] = {**old, **values}
             continue
         if item.fetch_status in {"failed", "blocked", "empty"} and old["description"]:
             continue
@@ -61,4 +68,5 @@ def ingest_observations(repository, observations):
         }
         repository.update_enrichment(item.dedupe_key, values)
         repository.cache_enrichment(item.url, values)
+        current[item.dedupe_key] = {**old, **values}
     return result

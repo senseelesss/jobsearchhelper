@@ -3,6 +3,26 @@
 As of 2026-11-05. This file records observed results separately from the target
 architecture. No claim of full unattended V1 completion is made.
 
+## Wave 1 merged: M1 Postgres + M2 ATS + M3/M4 agents — 2026-12-18
+
+Wave 1 branches are merged on the M1 repository layer. The M3/M4 tables
+(`triage_results`, `ai_spend_ledger`) moved into the shared schema, so they get the
+same Postgres type/collation mapping; their methods use portable SQL only. No raw
+SQL remains outside `storage.py`/`db.py`, and every run lock uses `run_lock_path`.
+`daily` reads companies from the stored config when the `--companies` file is
+missing (like profile and searches); `config-push --kind companies` validates with
+the M2 watchlist rules. Coach/scout auto-add edit the local file with SQLite or when
+the file exists, and update the stored `searches`/`companies` config on Postgres
+without a local file.
+
+Final counts after the merge (local PostgreSQL 16.15, Ruff passed):
+SQLite mode **347 passed, 11 skipped** (Postgres cases of dual-backend tests);
+Postgres mode (`JOB_RADAR_TEST_DATABASE_URL`, each test on its own schema)
+**358 passed**, including 3 `sqlite_only` tests that stay on SQLite; the same 358
+passed on an ICU `en-US` collation database. These counts supersede the per-branch
+counts in the M1, M2 and M3/M4 notes below. Still unverified live: Neon (including
+its pooled endpoint), real ATS boards, triage/scout quality and cost.
+
 ## M1 — Postgres + SQLite repository — 2026-12-18
 
 `JobRepository` accepts a SQLite path (unchanged raw `sqlite3` connection) or a
@@ -30,6 +50,22 @@ errors (revision 8). Ruff passed. CI gained a `test-postgres` job with a Postgre
 service. No network calls to job sites, Telegram or AI were made. Not yet verified:
 a live Neon database and the pooled (PgBouncer) endpoint; prepared statements are
 disabled for that case.
+
+## M3 triage + M4 company scout — 2026-12-18
+
+Implemented with fake providers only (no paid AI, network or Telegram calls):
+`agents/triage.py` (review rows with full description → validated `TriageResult`,
+cache `triage_results`, per-run call/cost caps, 24h failure cooldown,
+`effective_status` that never promotes hard-rule or expired rows),
+`daily --triage-limit/--triage-max-cost` with a `triage` run stage, triage columns
+in JSON/Excel and digest; `agents/scout.py` (weekly proposals, deterministic
+`verify_board` checks, atomic capped `--scout-auto-add` to the companies YAML,
+report + Telegram via outbox) wired into `crew`; optional `OPENAI_BASE_URL`;
+`ai_spend_ledger` with the `AI_DAILY_BUDGET_USD` guard for daily and crew.
+Observed: **217 tests passed** (189 before, +28 new) and Ruff passed. Not yet
+verified live: real triage quality/cost, scout proposals against the real ATS
+module (`job_radar.sources.ats`, built in parallel), Postgres execution of the
+new tables.
 
 ## Production launch checkpoint — 2026-11-05
 
@@ -271,3 +307,27 @@ Remaining acceptance: user review of Excel import and real Telegram delivery,
 deployment to a chosen persistent host, restore/off-host monitoring setup and a
 seven-day unattended run. Source-query cursor resume and more conservative fuzzy
 repost matching remain future work. Automatic application submission is absent.
+
+## M2 — company career boards via official ATS APIs — 2026-12-18
+
+Implemented `sources/ats.py` (Greenhouse, Lever incl. EU instance, Ashby,
+SmartRecruiters with bounded pagination, Recruitee, Personio XML), the
+`companies.py` watchlist (`data/companies.yaml`, max 100 enabled), `daily`
+integration (each board is an independent `ats://` source with its own status) and
+`ats-verify`. Descriptions arrive with the listing; enrichment now resolves the
+detail adapter before any request, so board rows cost no detail fetch and keep
+their text on refresh. `ingest_observations` reads the job table once per batch
+instead of once per described item.
+
+Verification: synthetic fixtures for every ATS (normal, empty, schema-changed,
+malformed, HTTP 401/403/404/429/503, transport error, cross-host redirect, geo
+filter, HTML-to-text, tracking parameters, company-scoped IDs, XML entity
+rejection), idempotent replay through `ingest_observations` (10 inserted, then
+0 inserted / 0 changed / 10 unchanged) and a `daily_cycle` run with two working
+boards and one 404 board. **305 tests passed** (189 before, 116 new) and Ruff
+passed.
+
+Not verified: no real ATS host was reachable from the development sandbox, so no
+live board was fetched. Run `ats-verify` on a few real boards before enabling
+them; record the result here and add a fixture for any response that differs
+from the documented schema.

@@ -205,6 +205,42 @@ CREATE TABLE IF NOT EXISTS app_config (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS triage_results (
+    triage_cache_key TEXT PRIMARY KEY,
+    semantic_key TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    description_hash TEXT NOT NULL,
+    profile_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    verdict TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    response_id TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_triage_results_description
+ON triage_results(description_hash, prompt_version, created_at);
+CREATE TABLE IF NOT EXISTS ai_spend_ledger (
+    entry_id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_spend_ledger_day ON ai_spend_ledger(day);
 CREATE TABLE IF NOT EXISTS daily_alert_items (
     chat_hash TEXT NOT NULL,
     dedupe_key TEXT NOT NULL,
@@ -1605,3 +1641,97 @@ class JobRepository:
 
     def close(self) -> None:
         self.connection.close()
+
+    # ------------------------------------------------------------------
+    # M3/M4 agents: triage results and AI spend ledger (tables live in SCHEMA).
+    # Portable SQL only (SQLite + Postgres); additive tables, no rewrites.
+    # ------------------------------------------------------------------
+    def triage_result(self, triage_cache_key: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM triage_results WHERE triage_cache_key = ?",
+            (triage_cache_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def save_triage_result(self, values: dict[str, Any]) -> None:
+        """Insert or replace the outcome for one cache key; attempts accumulate."""
+        self.connection.execute(
+            """
+            INSERT INTO triage_results (
+                triage_cache_key, semantic_key, dedupe_key, description_hash,
+                profile_hash, model, prompt_version, status, verdict, confidence,
+                reason, result_json, input_tokens, output_tokens, total_tokens,
+                estimated_cost_usd, response_id, error, attempts, created_at, updated_at
+            ) VALUES (
+                :triage_cache_key, :semantic_key, :dedupe_key, :description_hash,
+                :profile_hash, :model, :prompt_version, :status, :verdict, :confidence,
+                :reason, :result_json, :input_tokens, :output_tokens, :total_tokens,
+                :estimated_cost_usd, :response_id, :error, 1, :created_at, :created_at
+            )
+            ON CONFLICT(triage_cache_key) DO UPDATE SET
+                semantic_key = excluded.semantic_key,
+                dedupe_key = excluded.dedupe_key,
+                status = excluded.status,
+                verdict = excluded.verdict,
+                confidence = excluded.confidence,
+                reason = excluded.reason,
+                result_json = excluded.result_json,
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                total_tokens = excluded.total_tokens,
+                estimated_cost_usd = excluded.estimated_cost_usd,
+                response_id = excluded.response_id,
+                error = excluded.error,
+                attempts = triage_results.attempts + 1,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at
+            """,
+            values,
+        )
+        self.connection.commit()
+
+    def latest_triage_by_description(self, prompt_version: str) -> dict[str, dict[str, Any]]:
+        """Newest successful triage per description hash for one prompt version."""
+        rows = self.connection.execute(
+            """
+            SELECT * FROM triage_results
+            WHERE status = 'success' AND prompt_version = ?
+            ORDER BY created_at DESC, triage_cache_key DESC
+            """,
+            (prompt_version,),
+        ).fetchall()
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            latest.setdefault(row["description_hash"], dict(row))
+        return latest
+
+    def triage_results(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT * FROM triage_results ORDER BY created_at DESC, triage_cache_key DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_ai_spend(self, values: dict[str, Any]) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO ai_spend_ledger (
+                entry_id, day, operation, model, input_tokens, output_tokens,
+                estimated_cost_usd, created_at
+            ) VALUES (
+                :entry_id, :day, :operation, :model, :input_tokens, :output_tokens,
+                :estimated_cost_usd, :created_at
+            )
+            ON CONFLICT(entry_id) DO NOTHING
+            """,
+            values,
+        )
+        self.connection.commit()
+
+    def ai_spend_for_day(self, day: str) -> float:
+        row = self.connection.execute(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM ai_spend_ledger WHERE day = ?",
+            (day,),
+        ).fetchone()
+        return float(row[0] or 0)
+
+    # ---------------------- end of M3/M4 agent block -------------------

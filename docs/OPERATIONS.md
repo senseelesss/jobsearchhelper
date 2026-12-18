@@ -60,9 +60,12 @@ connect; concurrent first connections are serialized with an advisory lock.
 
 `config-push` validates the YAML (searches use the same rules as `daily`) and stores
 it as JSON in the `app_config` table; `config-show` prints only keys, counts and the
-update time. Profile and searches are read from the database only when the local
-file is missing, so local runs are unchanged. The coach's `--coach-auto-add` still
-edits the local searches file.
+update time. Profile, searches and companies are read from the database only when
+the local file is missing, so local runs are unchanged (no file and no stored
+companies means no boards). Agent auto-add follows the same rule: with SQLite, or
+whenever the local file exists, `--coach-auto-add`/`--scout-auto-add` edit the
+searches/companies file; with Postgres and no local file they update the stored
+`searches`/`companies` config instead, so no stray file shadows the database copy.
 
 Backups after `daily`: SQLite keeps verified `.db` copies; Postgres writes a JSON
 export of every table to `outputs/daily/backups/job-radar-*.json` (last 7 kept).
@@ -106,6 +109,30 @@ and produce an explicit partial result instead of pretending coverage is complet
 Already collected records survive a later-page failure. Empty, blocked, expired
 detail, rate-limited, malformed-layout and transient failures remain distinct.
 No complete crawl or vacancy closure is inferred from a bounded scan.
+
+## Company career boards (ATS watchlist)
+
+Employers using Greenhouse, Lever, Ashby, SmartRecruiters, Recruitee or Personio
+publish their openings through official public job-board APIs, with full
+descriptions (SmartRecruiters: snippets only). Probe a board first; nothing is
+written to the database:
+
+```bash
+./bin/job-radar ats-verify --ats greenhouse --slug <slug>
+./bin/job-radar ats-verify --ats lever --slug <slug> --instance eu --json
+```
+
+It prints the status, total postings, the number kept by the geography prefilter
+(Vienna/Austria/remote/unknown), three sample titles and exits nonzero for
+`failed`, `blocked` or `rate_limited`. Then copy `companies.example.yaml` to
+`data/companies.yaml` and add verified boards (`name`, `ats`, `slug`, optional
+`enabled`, Lever-only `instance: eu`; at most 100 enabled). `daily` reads it by
+default (`--companies PATH` to override). A missing file means no boards; an
+invalid file is reported as `Company configuration: ...` while saved searches and
+email still run. Each board is an independent source in `report.sources`, named
+`{ats}:{slug}` (for example `greenhouse:examplelabs`), and is fetched over plain
+HTTP even when `--transport playwright` is used for searches. Details and failure
+semantics: [SOURCES.md](SOURCES.md#company-career-boards-m2-implemented).
 
 ## Test email and direct collection together
 
@@ -155,6 +182,39 @@ alerts. Without scoring, the digest clearly labels its rule-based shortlist.
 Requests have configurable input/output/timeout/retry bounds in `.env.example`.
 Failed scores can retry after 24h within the daily call budget; use
 `--score-retry-failed` only for an explicit bounded retry of failed inputs.
+
+## Optional AI triage of review vacancies
+
+`--triage-limit N` (default 0 = off) adds a triage stage after screening and
+before scoring. At most N `review` vacancies with a full fetched description are
+classified (verdict, reason, confidence); `--triage-max-cost 0.05` caps the run's
+estimated triage cost. Results are cached per description/profile/model/prompt;
+failures keep the vacancy in `review` and retry after 24h. A medium/high-confidence
+`eligible` verdict lets the vacancy be scored and alerted like a rule-eligible one;
+a `rejected` verdict removes it from alerts but keeps it in Excel. Columns
+`triage_verdict`, `triage_reason` and `effective_status` appear in
+`vacancies.json` and `vacancies.xlsx`; `run_stage_history` gets a `triage` stage.
+
+```bash
+job-radar daily --no-email --triage-limit 5 --score-limit 3
+```
+
+## AI gateway and daily budget
+
+`OPENAI_BASE_URL` (optional) routes requests through an OpenAI-compatible gateway
+such as Vercel AI Gateway. `AI_DAILY_BUDGET_USD` (optional) is a hard limit on the
+day's recorded AI spend across `daily` and `crew`; once reached, scoring, triage,
+writer, coach and scout make no further provider calls that day and the report
+lists the budget stop. Spend is recorded in the `ai_spend_ledger` table.
+
+## Weekly scout for company boards
+
+`crew` runs a weekly scout when an AI provider is configured. It proposes
+Vienna/Austria employers with ATS slugs, verifies each board through the public
+ATS API and reports only live boards with Austria postings. Add `--scout-auto-add`
+to append them to `--companies data/companies.yaml` (≤5 per run, ≤100 total);
+`--scout-now` forces a run. The scout is skipped until the ATS source module is
+installed.
 
 ## Connect Telegram
 

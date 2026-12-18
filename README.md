@@ -1,6 +1,7 @@
 # Job Radar
 
-Vacancy collector for Gmail alerts and direct LinkedIn/karriere.at searches.
+Vacancy collector for Gmail alerts, direct LinkedIn/karriere.at searches and
+company career boards (ATS APIs).
 
 Production launch checkpoint (2026-11-05): local collection, two real AI scores,
 Telegram acknowledgement and restart replay are verified. Ubuntu hosting and
@@ -13,6 +14,16 @@ and must not be scheduled alongside it.
 The first command reads the last N days of Gmail alerts, extracts individual jobs,
 removes tracking parameters, deduplicates them by source ID, and stores them in SQLite.
 
+## Company career boards — 2026-12-18 (M2)
+
+`daily` also collects a watchlist of company boards (Greenhouse, Lever, Ashby,
+SmartRecruiters, Recruitee, Personio) through their official public job-board
+APIs, with full descriptions and a Vienna/Austria/remote geography prefilter.
+Copy `companies.example.yaml` to `data/companies.yaml`, check each board with
+`job-radar ats-verify --ats <ats> --slug <slug>`, and see
+[OPERATIONS.md](docs/OPERATIONS.md#company-career-boards-ats-watchlist). Live checks
+against real boards are still pending.
+
 ## Autopilot with an agent crew — 2026-12-18
 
 `daily` (scout + analyst) is now followed by `crew`: a writer agent that drafts
@@ -20,6 +31,12 @@ cover letters for the best matches, an inbox agent that tracks employer replies
 in Gmail and updates application states, and a weekly coach that reports the
 funnel and adds new searches. On macOS, `deploy/macos/install.sh` installs both
 as LaunchAgents. See [Agent crew and autopilot](docs/AGENT_CREW.md).
+
+Optional AI triage (`daily --triage-limit N`) gives `review` vacancies with a full
+description a validated, cached verdict before scoring; a weekly scout
+(`crew`) proposes company ATS boards and adds only verified ones with
+`--scout-auto-add`. `OPENAI_BASE_URL` enables an OpenAI-compatible gateway such as
+Vercel AI Gateway, and `AI_DAILY_BUDGET_USD` caps the day's AI spend.
 
 ## Architecture update — 2026-11-04
 
@@ -143,8 +160,9 @@ job-radar config-push --kind companies --file data/companies.yaml
 job-radar config-show --kind profile   # prints keys and counts, never values
 ```
 
-When `data/candidate_profile.yaml` or the `--searches` file is absent, commands
-read the stored copy; an existing file always wins. `daily` backups are SQLite
+When `data/candidate_profile.yaml`, the `--searches` or the `--companies` file is
+absent, commands read the stored copy; an existing file always wins. On Postgres
+without local files, coach/scout auto-add update the stored config. `daily` backups are SQLite
 copies for SQLite and JSON exports of every table for Postgres.
 
 ## 2. Collect The Last 10 Days
@@ -264,6 +282,9 @@ OPENAI_API_KEY=...
 OPENAI_MODEL=gpt-5.4-nano
 OPENAI_INPUT_COST_PER_MILLION=0.20
 OPENAI_OUTPUT_COST_PER_MILLION=1.25
+# optional
+OPENAI_BASE_URL=https://ai-gateway.vercel.sh/v1
+AI_DAILY_BUDGET_USD=0.50
 ```
 
 The model and prices are environment settings so they can be updated together.

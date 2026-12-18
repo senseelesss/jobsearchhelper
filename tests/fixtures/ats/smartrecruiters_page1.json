@@ -1,0 +1,28 @@
+{
+  "offset": 0,
+  "limit": 2,
+  "totalFound": 3,
+  "content": [
+    {
+      "id": "744000000000001",
+      "name": "Junior Python Developer",
+      "uuid": "11111111-2222-3333-4444-555555555551",
+      "refNumber": "REF1",
+      "company": {"identifier": "ExampleLabs", "name": "Example Labs"},
+      "releasedDate": "2026-12-02T12:00:00.000Z",
+      "location": {"city": "Vienna", "region": "Vienna", "country": "at", "remote": false},
+      "department": {"id": "1", "label": "IT"},
+      "function": {"id": "information_technology", "label": "Information Technology"},
+      "typeOfEmployment": {"label": "Full-time"},
+      "experienceLevel": {"id": "entry_level", "label": "Entry Level"},
+      "ref": "https://api.smartrecruiters.com/v1/companies/ExampleLabs/postings/744000000000001"
+    },
+    {
+      "id": "744000000000002",
+      "name": "Warehouse Associate",
+      "releasedDate": "2026-12-03T12:00:00.000Z",
+      "location": {"city": "Lyon", "country": "fr", "remote": false},
+      "ref": "https://api.smartrecruiters.com/v1/companies/ExampleLabs/postings/744000000000002"
+    }
+  ]
+}

@@ -66,13 +66,19 @@ def search_urls(keywords: str) -> list[tuple[str, str]]:
     ]
 
 
-def add_searches(path: Path, keywords: list[str]) -> list[str]:
-    """Append coach searches; enabled only while the global limit allows it."""
+def add_searches(path: Path | None, keywords: list[str], repository=None) -> list[str]:
+    """Append coach searches; enabled only while the global limit allows it.
+
+    ``path=None`` updates the database ``searches`` config instead of a file.
+    """
     import yaml
 
-    from job_radar.searches import load_searches, validate_search_url
+    from job_radar.searches import load_searches, parse_searches, validate_search_url
 
-    data = yaml.safe_load(path.read_text()) if path.exists() else {"searches": []}
+    if path is None:
+        data = repository.config_value("searches") or {"searches": []}
+    else:
+        data = yaml.safe_load(path.read_text()) if path.exists() else {"searches": []}
     items = list(data.get("searches", []))
     names = {item.get("name") for item in items}
     urls = {item.get("url") for item in items}
@@ -88,7 +94,12 @@ def add_searches(path: Path, keywords: list[str]) -> list[str]:
             enabled += on
             names.add(search.name)
             added.append(search.name + ("" if on else " (вимкнено: ліміт 8)"))
-    if added:
+    if added and path is None:
+        parse_searches({"searches": items})
+        repository.set_config(
+            "searches", json.dumps({"searches": items}, ensure_ascii=False, sort_keys=True)
+        )
+    elif added:
         temporary = path.with_suffix(".pending.yaml")
         temporary.write_text(yaml.safe_dump({"searches": items}, allow_unicode=True, sort_keys=False))
         load_searches(temporary)
@@ -141,6 +152,11 @@ def coach_agent(
                 item.get("url", "")
                 for item in (yaml.safe_load(searches_path.read_text()) or {}).get("searches", [])
             ]
+        elif searches_path is None:
+            current = [
+                item.get("url", "")
+                for item in (repository.config_value("searches") or {}).get("searches", [])
+            ]
         payload = {
             "candidate_profile": {
                 key: profile.get(key)
@@ -172,8 +188,11 @@ def coach_agent(
                 lines += ["", "Нові пошукові запити:"] + [
                     f"• {item.keywords} — {item.reason}" for item in advice.suggested_searches
                 ]
-            if auto_add and searches_path and result.suggestions:
-                result.added_searches = add_searches(searches_path, result.suggestions)
+            if auto_add and result.suggestions:
+                # No file path: searches live in the database config (Vercel/Postgres).
+                result.added_searches = add_searches(
+                    searches_path, result.suggestions, repository
+                )
                 if result.added_searches:
                     lines.append("Додано до щоденного пошуку: " + ", ".join(result.added_searches))
         except Exception as error:

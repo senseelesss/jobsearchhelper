@@ -47,13 +47,16 @@ def review_rows(repository, profile_hash=None, model=None):
         row["alternate_source_urls"] = [x["url"] for x in group[1:]]
         row["source_keys"] = [x["dedupe_key"] for x in group]
         rows.append(row)
+    from job_radar.agents.triage import attach_triage
+
+    attach_triage(repository, rows)
     return rows
 
 
 def _reviewable(row):
     return (
         not is_expired(row)
-        and row["screening_status"] in {"eligible", "review"}
+        and (row.get("effective_status") or row["screening_status"]) in {"eligible", "review"}
         and row["application_state"] in {"not_applied", "saved"}
         and row["hours_status"] != "full_time_only"
     )
@@ -113,9 +116,12 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
         )
         if row.get("provisional") and score is not None:
             label += " (provisional)"
+        triage = ""
+        if row.get("triage_verdict"):
+            triage = f"AI triage: {row['triage_verdict']} — {row.get('triage_reason', '')[:120]}\n"
         line = (
             f"\n\n{row['title'][:120]} · {row['company'][:80]}\n{label}\n"
-            f"Hours: {row['hours_status']}\n{row['url']}"
+            f"Hours: {row['hours_status']}\n{triage}{row['url']}"
         )
         if len((text + line).encode("utf-16-le")) // 2 > 3800:
             break
@@ -178,6 +184,47 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
         report["telegram"] = "unknown"
 
 
+def _triage_stage(
+    repository, report, run_id, provider, profile, limit, max_cost_usd,
+    input_cost_per_million, output_cost_per_million, progress,
+):
+    from job_radar.agents.triage import run_triage
+
+    stage = report["triage"]
+    errors = []
+    if provider is None:
+        stage["status"] = "unavailable"
+        errors.append("Triage unavailable; check API key and candidate profile")
+    else:
+        try:
+            progress(f"Triage: at most {limit} review vacancies...")
+            summary = run_triage(
+                repository, provider, profile, limit=limit, max_cost_usd=max_cost_usd,
+                input_cost_per_million=input_cost_per_million,
+                output_cost_per_million=output_cost_per_million,
+            )
+            stage.update(
+                candidates=summary.candidates, triaged=summary.triaged,
+                cached=summary.cached, failed=summary.failed, cooldown=summary.cooldown,
+                skipped=summary.skipped, verdicts=summary.verdicts,
+                budget_stopped=summary.budget_stopped,
+                estimated_cost_usd=summary.estimated_cost_usd, status=summary.status,
+            )
+            report["estimated_cost_usd"] += summary.estimated_cost_usd
+            errors.extend(
+                error if error.startswith("Triage") else f"Triage: {error}"
+                for error in dict.fromkeys(summary.errors)
+            )
+        except Exception as error:
+            stage["status"] = "failed"
+            errors.append(f"Triage: {error_label(error)}")
+    report["errors"].extend(errors)
+    repository.record_run_stage(
+        run_id, "triage", status=stage["status"],
+        item_count=int(stage.get("triaged", 0)), error="; ".join(errors),
+    )
+
+
 def daily_cycle(
     database: Path | str,
     searches,
@@ -198,6 +245,9 @@ def daily_cycle(
     score_retry_failed=False,
     day=None,
     email_budget_seconds=120,
+    triage_limit=0,
+    triage_max_cost_usd=0.05,
+    ai_daily_budget_usd=None,
 ):
     def progress(message):
         if on_progress is not None:
@@ -219,6 +269,10 @@ def daily_cycle(
         "newly_relevant": 0,
         "telegram": "disabled",
         "telegram_sent_this_run": False,
+        "triage": {
+            "requested": triage_limit > 0,
+            "status": "disabled" if not triage_limit else "pending",
+        },
         "scoring": {
             "requested": score_limit > 0,
             "scored": 0,
@@ -237,6 +291,14 @@ def daily_cycle(
         repository.interrupt_stale_runs()
         run_id = repository.start_run(10, False, telegram is None)
         report["run_id"] = run_id
+        if provider is not None:
+            from job_radar.ai.budget import budgeted
+
+            # Every paid call is recorded in the daily spend ledger and stops at the budget.
+            provider = budgeted(
+                provider, repository, ai_daily_budget_usd,
+                input_cost_per_million, output_cost_per_million,
+            )
         rows = []
         try:
             if import_workbook:
@@ -360,11 +422,18 @@ def daily_cycle(
 
                 profile_hash = candidate_profile_hash(profile)
             model = provider.model if provider else None
+            if triage_limit:
+                _triage_stage(
+                    repository, report, run_id, provider, profile, triage_limit,
+                    triage_max_cost_usd, input_cost_per_million, output_cost_per_million,
+                    progress,
+                )
             rows = review_rows(repository, profile_hash, model)
+            # Triage-eligible review rows are scored like rule-eligible ones.
             score_keys = {
                 row["semantic_key"]
                 for row in rows
-                if _reviewable(row) and row["screening_status"] == "eligible"
+                if _reviewable(row) and row["effective_status"] == "eligible"
             }
             report["eligible_for_scoring"] = len(score_keys)
             if score_limit:
@@ -382,7 +451,7 @@ def daily_cycle(
                             repository,
                             provider,
                             profile or {},
-                            only="eligible",
+                            only=None,
                             limit=score_limit,
                             retry_failed=score_retry_failed,
                             semantic_keys=score_keys,
@@ -390,7 +459,7 @@ def daily_cycle(
                             input_cost_per_million=input_cost_per_million,
                             output_cost_per_million=output_cost_per_million,
                         )
-                        report["estimated_cost_usd"] = result.estimated_cost_usd
+                        report["estimated_cost_usd"] += result.estimated_cost_usd
                         report["cost_may_exclude_failed_requests"] = result.failed > 0
                         report["scoring"].update(
                             scored=result.scored,

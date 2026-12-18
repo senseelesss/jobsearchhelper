@@ -10,6 +10,7 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from job_radar.application_models import ApplicationDraftContent
 
+from job_radar.ai.budget import AIBudgetExceeded
 from job_radar.ai.provider import AIProvider, TokenUsage
 from job_radar.candidate import candidate_profile_hash
 from job_radar.enrichment_adapters.common import description_hash
@@ -89,6 +90,9 @@ def scoring_candidates(
             continue
         if group_expired(group):
             continue
+        # Mixed groups score the eligible listing; triage-eligible review groups
+        # (daily) keep their canonical order.
+        in_scope.sort(key=lambda row: row["screening_status"] != "eligible")
         candidates.append(_effective_vacancy(in_scope[0]))
     return candidates
 
@@ -185,7 +189,7 @@ def score_jobs(
     scored = cached = failed = skipped = 0
     estimated_cost_usd = 0.0
     errors: list[str] = []
-    for vacancy in candidates:
+    for position, vacancy in enumerate(candidates):
         provisional = bool(vacancy["provisional"])
         cache_key = score_cache_key(
             str(vacancy["semantic_key"]),
@@ -257,6 +261,11 @@ def score_jobs(
             )
             scored += 1
             estimated_cost_usd += cost
+        except AIBudgetExceeded as error:
+            # Daily budget guard: stop calling the provider; nothing is marked failed.
+            errors.append(str(error))
+            skipped += len(candidates) - position
+            break
         except Exception as error:
             errors.append(error_label(error))
             repository.save_job_score(
@@ -435,6 +444,9 @@ def draft_jobs(
                 )
             )
             estimated_cost_usd += cost
+        except AIBudgetExceeded as error:
+            errors.append(str(error))
+            break
         except Exception as error:
             errors.append(error_label(error))
             repository.save_application_draft(

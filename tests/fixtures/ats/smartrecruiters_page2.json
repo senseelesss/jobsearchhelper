@@ -1,0 +1,16 @@
+{
+  "offset": 2,
+  "limit": 2,
+  "totalFound": 3,
+  "content": [
+    {
+      "id": "744000000000003",
+      "name": "Software Engineering Intern",
+      "releasedDate": "2026-12-04T12:00:00.000Z",
+      "location": {"city": "", "country": "", "remote": true},
+      "function": {"label": "Engineering"},
+      "experienceLevel": {"label": "Internship"},
+      "ref": "https://api.smartrecruiters.com/v1/companies/ExampleLabs/postings/744000000000003"
+    }
+  ]
+}

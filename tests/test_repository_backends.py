@@ -295,3 +295,65 @@ def test_cli_config_push_and_show_hide_profile_values(backend_database, tmp_path
         run("config-push", "--kind", "searches", "--file", str(bad))
     with pytest.raises(SystemExit):
         run("config-show", "--kind", "companies")
+    example = Path(__file__).parent.parent / "companies.example.yaml"
+    assert "companies: 0 items" in run("config-push", "--kind", "companies", "--file", str(example))
+    bad.write_text("companies:\n  - {ats: nope, slug: x}\n")
+    with pytest.raises(ValueError):
+        run("config-push", "--kind", "companies", "--file", str(bad))
+
+
+def test_agent_tables_are_portable(backend_database):
+    values = {
+        "triage_cache_key": "t1", "semantic_key": "s", "dedupe_key": "d",
+        "description_hash": "h", "profile_hash": "p", "model": "m", "prompt_version": "v1",
+        "status": "success", "verdict": "eligible", "confidence": "high", "reason": "ok",
+        "result_json": "{}", "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+        "estimated_cost_usd": 0.001, "response_id": "", "error": "",
+        "created_at": "2026-12-18T10:00:00+00:00",
+    }
+    spend = {
+        "entry_id": "e1", "day": "2026-12-18", "operation": "triage", "model": "m",
+        "input_tokens": 10, "output_tokens": 5, "estimated_cost_usd": 0.25,
+        "created_at": "2026-12-18T10:00:00+00:00",
+    }
+    with JobRepository(backend_database) as repository:
+        repository.save_triage_result(values)
+        repository.save_triage_result({**values, "verdict": "review"})
+        stored = repository.triage_result("t1")
+        assert (stored["attempts"], stored["verdict"]) == (2, "review")
+        assert set(repository.latest_triage_by_description("v1")) == {"h"}
+        assert len(repository.triage_results()) == 1
+        repository.record_ai_spend(spend)
+        repository.record_ai_spend(spend)
+        repository.record_ai_spend({**spend, "entry_id": "e2", "estimated_cost_usd": 0.5})
+        assert repository.ai_spend_for_day("2026-12-18") == pytest.approx(0.75)
+        assert repository.ai_spend_for_day("2026-12-19") == 0.0
+
+
+def test_agents_and_daily_use_database_config_without_files(backend_database, tmp_path):
+    from job_radar.agents.coach import add_searches
+    from job_radar.agents.scout import add_companies, load_company_entries
+    from job_radar.cli import _config_file, _load_boards
+    from job_radar.companies import load_companies
+
+    proposal = {"name": "Acme", "ats": "greenhouse", "slug": "acme", "austria_jobs": 2}
+    missing = tmp_path / "companies.yaml"
+    with JobRepository(backend_database) as repository:
+        assert load_company_entries(None, repository) == ({}, [])
+        assert add_companies(None, [proposal], repository=repository) == [
+            "Acme (greenhouse/acme)"
+        ]
+        assert add_companies(None, [proposal], repository=repository) == []
+        assert [c.slug for c in load_companies(missing, repository=repository)] == ["acme"]
+        added = add_searches(None, ["data engineer"], repository)
+        assert len(added) == 2
+        assert len(load_searches(tmp_path / "searches.yaml", repository)) == 2
+    assert not missing.exists() and not (tmp_path / "searches.yaml").exists()
+    errors = []
+    boards = _load_boards(missing, errors, backend_database)
+    assert errors == [] and [board.company.slug for board in boards] == ["acme"]
+    # Agents edit the local file unless the database is Postgres and no file exists.
+    expected = None if isinstance(backend_database, str) else missing
+    assert _config_file(missing, backend_database) == expected
+    missing.write_text("companies: []\n")
+    assert _config_file(missing, backend_database) == missing

@@ -1,0 +1,40 @@
+[
+  {
+    "id": "0f1e2d3c-1111-4aaa-9bbb-000000000001",
+    "text": "Working Student Automation (m/w/d)",
+    "hostedUrl": "https://jobs.lever.co/examplelabs/0f1e2d3c-1111-4aaa-9bbb-000000000001?lever-source=linkedin&utm_campaign=x",
+    "applyUrl": "https://jobs.lever.co/examplelabs/0f1e2d3c-1111-4aaa-9bbb-000000000001/apply",
+    "createdAt": 1796119200000,
+    "country": "AT",
+    "workplaceType": "hybrid",
+    "categories": {"location": "Wien", "allLocations": ["Wien"], "team": "Platform", "commitment": "Part-time"},
+    "descriptionPlain": "We automate workflows.\nYou help us grow.",
+    "description": "<div>We automate workflows.</div>",
+    "lists": [
+      {"text": "What you will do", "content": "<li>Build integrations</li><li>Write Node.js tools</li>"},
+      {"text": "What you bring", "content": "<li>Student of computer science</li>"}
+    ],
+    "additionalPlain": "20 hours per week."
+  },
+  {
+    "id": "0f1e2d3c-1111-4aaa-9bbb-000000000002",
+    "text": "Backend Developer",
+    "hostedUrl": "https://jobs.lever.co/examplelabs/0f1e2d3c-1111-4aaa-9bbb-000000000002",
+    "createdAt": 1796205600000,
+    "workplaceType": "remote",
+    "categories": {"team": "Platform", "commitment": "Full-time"},
+    "description": "<p>Remote role with <em>TypeScript</em>.</p>",
+    "lists": [],
+    "additional": "<p>Equipment provided.</p>"
+  },
+  {
+    "id": "0f1e2d3c-1111-4aaa-9bbb-000000000003",
+    "text": "Office Manager",
+    "hostedUrl": "https://jobs.lever.co/examplelabs/0f1e2d3c-1111-4aaa-9bbb-000000000003",
+    "createdAt": 1796292000000,
+    "country": "DE",
+    "workplaceType": "on-site",
+    "categories": {"location": "Berlin", "allLocations": ["Berlin", "Hamburg"], "team": "Operations"},
+    "descriptionPlain": "Keep the office running."
+  }
+]
