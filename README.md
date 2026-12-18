@@ -13,6 +13,14 @@ and must not be scheduled alongside it.
 The first command reads the last N days of Gmail alerts, extracts individual jobs,
 removes tracking parameters, deduplicates them by source ID, and stores them in SQLite.
 
+## Autopilot with an agent crew — 2026-12-18
+
+`daily` (scout + analyst) is now followed by `crew`: a writer agent that drafts
+cover letters for the best matches, an inbox agent that tracks employer replies
+in Gmail and updates application states, and a weekly coach that reports the
+funnel and adds new searches. On macOS, `deploy/macos/install.sh` installs both
+as LaunchAgents. See [Agent crew and autopilot](docs/AGENT_CREW.md).
+
 ## Architecture update — 2026-11-04
 
 The current implementation includes screening, enrichment, AI scoring, drafts,

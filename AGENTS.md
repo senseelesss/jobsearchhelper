@@ -18,6 +18,9 @@ application events, Excel interchange and optional daily Telegram are implemente
 Read `docs/OPERATIONS.md` for current commands. Server units are examples, not an
 installed deployment; seven-day unattended acceptance remains pending.
 
+Agent crew (`src/job_radar/agents/`, `crew` command): writer, inbox and coach
+run after `daily`; see `docs/AGENT_CREW.md`. Agents never submit applications.
+
 ## Product Priorities
 
 1. Never lose a potentially relevant vacancy.

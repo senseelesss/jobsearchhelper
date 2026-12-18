@@ -37,3 +37,19 @@ class ApplicationDraft(BaseModel):
     recruiter_message: str
     draft_status: Literal["ready", "failed", "not_applicable"]
     draft_error: str
+
+
+class SuggestedSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    keywords: str
+    reason: str
+
+
+class CoachAdvice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    suggested_searches: list[SuggestedSearch]
+    skill_gaps: list[str]
+    next_actions: list[str]
