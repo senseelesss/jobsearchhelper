@@ -69,9 +69,121 @@ searches/companies file; with Postgres and no local file they update the stored
 
 Backups after `daily`: SQLite keeps verified `.db` copies; Postgres writes a JSON
 export of every table to `outputs/daily/backups/job-radar-*.json` (last 7 kept).
-Rely on the provider's point-in-time recovery for Postgres restores. The run lock
-for a Postgres URL is a host-local file in the temp directory, so it only prevents
-overlapping runs on the same machine.
+Rely on the provider's point-in-time recovery for Postgres restores. On Postgres
+the run lock is a lease row in `stage_leases` (owner + expiry), so `daily`, `crew`
+and the Vercel stages exclude each other across machines; a second run fails with
+"another job-radar pipeline run is active". A crashed CLI run frees its lease after
+one hour, a crashed stage after 330 s. SQLite keeps the host-local file lock.
+Connections skip schema setup while `schema_meta.schema_version` matches the code.
+
+## Serverless operation (Vercel)
+
+Implemented and tested with fakes only; nothing is deployed. The step-by-step
+deployment guide is a separate document (M7).
+
+`api/index.py` exposes the FastAPI app from `job_radar.web`; all behaviour lives
+in `job_radar.stages` (one function per stage) and the existing modules. Vercel
+installs `requirements.txt` (identical to the `pyproject.toml` dependencies, checked
+by a test) on Python 3.12 (`.python-version`); `api/index.py` adds `src/` to
+`sys.path`, so the package does not have to be installed. HTTP transport only:
+Playwright is never used on Vercel. Files are written only to `/tmp/job-radar`
+(`JOB_RADAR_OUTPUT_DIR`); profile, searches and companies come from `app_config`
+(`config-push`).
+
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `GET /api/health` | none | 200 when healthy, 503 otherwise (uptime monitor); statuses and counts only |
+| `GET\|POST /api/cron/{stage}` | `Authorization: Bearer $CRON_SECRET` | run one stage; 409 busy, 500 failed |
+| `POST /api/telegram` | `X-Telegram-Bot-Api-Secret-Token` | webhook: Applied/Skip callbacks, `/status`, `/export` |
+| `GET /api/status` | Bearer `CRON_SECRET` | recent stage runs, collection progress, health |
+| `GET /api/export.xlsx?exp=&sig=` | HMAC link | current review workbook |
+
+Unset `CRON_SECRET` or `TELEGRAM_WEBHOOK_SECRET` makes the matching endpoints
+refuse (503). Secrets are compared in constant time.
+
+### Stages
+
+| Stage | Work | Repeat in the same window |
+| --- | --- | --- |
+| `collect` | Gmail alerts, saved searches, ATS boards; progress per window and source in `collect_progress` | continues with sources not done; afterwards `noop` |
+| `screen` | rule screening + optional AI triage (`JOB_RADAR_TRIAGE_LIMIT`) | rescreens, cached triage |
+| `score` | AI scoring of eligible rows (`JOB_RADAR_SCORE_LIMIT`, default 0 = skipped) | cached scores, no new calls |
+| `crew` | writer, inbox, weekly coach and scout | each agent dedupes itself |
+| `digest` | one Telegram digest per window with a 7-day Excel link | outbox: never sent twice |
+| `maintenance` | health alerts, weekly gzipped JSON backup to Telegram, pruning after 60 days | backup once per ISO week |
+
+A window is the Vienna date (morning) or `<date>-pm` after 14:00 (evening). The
+evening digest is only sent when it has new vacancies (`JOB_RADAR_EVENING_DIGEST`).
+Every stage stops starting new work when its budget (`JOB_RADAR_BUDGET_SECONDS`,
+default 240 of the 300 s limit) is nearly spent: a source starts only with 25 s
+(board), 45 s (Gmail) or 60 s (search) left, paid AI calls and scout board probes
+stop at the deadline without marking items failed. A failed or deferred source is
+retried by the next invocation in the window, at most `JOB_RADAR_MAX_SOURCE_ATTEMPTS`
+(2) times. All stages except `maintenance` share the `pipeline` lease, so
+overlapping invocations return `busy`; `maintenance` has its own lease.
+
+Run any stage locally with the same code (preview without Telegram):
+
+```bash
+job-radar stage collect --no-telegram
+job-radar stage digest --database "$DATABASE_URL"
+```
+
+### Schedule (Europe/Vienna, `vercel.json`)
+
+| Time | Stage | | Time | Stage |
+| --- | --- | --- | --- | --- |
+| 05:10 | maintenance | | 07:10 | crew |
+| 05:30, 05:50, 06:10 | collect ×3 | | 07:30 | digest |
+| 06:30 | screen | | 17:30, 17:50 | collect ×2 (evening window) |
+| 06:50 | score | | 18:10 / 18:30 / 18:50 | screen / score / digest |
+
+Entries are 20 minutes apart, so the order holds even with the 15-minute jitter of
+the Hobby plan. The schedules use `path` targets: the single FastAPI function also
+serves the webhook and health routes, which a private `schedule/v1beta` function
+cannot. Vercel sends `Authorization: Bearer $CRON_SECRET` to path targets, and the
+route rejects anything else. New static schedules start active in production only.
+
+### Gmail, Telegram and AI on serverless
+
+- Gmail: `job-radar gmail-token-export` prints the local token (refresh token and
+  client, no access token) for `GMAIL_TOKEN_JSON`. Serverless never authorizes
+  interactively; `invalid_grant` marks the Gmail source failed, sets the
+  `gmail_invalid_grant` health signal (503) and sends one alert per day until a
+  later Gmail run succeeds.
+- Telegram: set `TELEGRAM_WEBHOOK_SECRET`, deploy, then
+  `job-radar telegram-webhook-set --url https://<host>/api/telegram`
+  (`allowed_updates` callback_query + message, pending updates kept) and check with
+  `job-radar telegram-webhook-info`. While a webhook is set, `telegram-poll` gets
+  nothing. Only the configured chat is processed; each `update_id` is handled once
+  and the ledger request ID (`telegram:<callback id>`) makes redeliveries replays.
+  Long ATS vacancy IDs use a hashed callback (`applyjob:#<sha256 prefix>`).
+- AI: every stage wraps the provider with the `AI_DAILY_BUDGET_USD` ledger guard;
+  exhaustion stops further calls that day and sends one alert.
+
+### Health, alerts, backups and logs
+
+`/api/health` is 503 when no `collect` succeeded for 36 h (or none yet, 36 h after
+the first stage run), a stage failed or was interrupted twice in a row, a Telegram
+delivery is `unknown`, or Gmail needs re-authorization. After every stage the same
+conditions, plus a spent AI budget, produce Telegram alerts through the outbox at
+most once per condition per Vienna day (`alert:<condition>:<day>:<chat hash>`).
+Backups: rely on Neon point-in-time recovery; in addition `maintenance` sends a
+gzipped JSON export of every table to the owner chat once per ISO week (outbox key
+`backup:<year>-W<week>:<chat hash>`; Telegram's bot upload limit is 50 MB). It
+contains the whole database, including private configuration, and goes only to
+the configured owner chat; disable with `JOB_RADAR_TELEGRAM_BACKUP=false`. Vercel
+Blob upload is not implemented. Each stage, webhook update and health failure
+writes one JSON log line (stage, window, status, duration, counts, error count)
+without vacancy data, chat IDs or secrets.
+
+### Environment variables
+
+`DATABASE_URL` (Neon), `CRON_SECRET`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
+`TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, `GMAIL_TOKEN_JSON`, optional
+`EXPORT_SIGNING_KEY`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, price
+variables and `AI_DAILY_BUDGET_USD`, plus the `JOB_RADAR_*` stage tunables listed
+in `.env.example`.
 
 ## Paste filtered search URLs
 

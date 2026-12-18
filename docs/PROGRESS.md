@@ -3,6 +3,42 @@
 As of 2026-11-05. This file records observed results separately from the target
 architecture. No claim of full unattended V1 completion is made.
 
+## Wave 2: M5 Vercel application + M6 reliability — 2026-12-18
+
+Implemented and tested with fakes only (no calls to job sites, Telegram, Gmail,
+Vercel or AI; nothing deployed). `api/index.py` serves the FastAPI app from
+`job_radar.web`: `/api/health` (200/503), `/api/cron/{collect,screen,score,crew,
+digest,maintenance}` (constant-time Bearer `CRON_SECRET`, refuses when unset, 409
+busy), `/api/telegram` (secret-token header, owner chat only, `update_id`
+idempotency with one retry then abandon), `/api/status` and HMAC-signed 7-day
+`/api/export.xlsx` links (also in the digest and via `/export`). `job_radar.stages`
+splits the cycle into idempotent stages with a 240 s budget; `collect` stores
+per-window, per-source progress so repeated invocations finish Gmail, searches and
+up to 100 ATS boards and later calls are no-ops. Postgres runs use a lease table
+(`stage_leases`) instead of the host-local file lock; connections skip DDL and
+migrations while `schema_meta.schema_version` matches. Gmail reads
+`GMAIL_TOKEN_JSON` (refresh only; `invalid_grant` → health signal + alert); CLI
+gained `stage`, `gmail-token-export`, `telegram-webhook-set` and
+`telegram-webhook-info`. M6: alerts once per condition per Vienna day through the
+outbox (stage failed twice, collect stale > 36 h, Gmail invalid_grant, AI budget
+spent), weekly gzipped JSON backup as a Telegram document, JSON stage logs without
+PII, `AI_DAILY_BUDGET_USD` and a deadline guard on every AI stage. Found and fixed
+on the way: Applied/Skip buttons rejected ATS vacancy IDs, and long ATS IDs could
+exceed Telegram's 64-byte callback limit (now hashed).
+
+Packaging: `requirements.txt` equals the `pyproject.toml` dependencies (fastapi and
+psycopg became core), `.python-version` 3.12, `vercel.json` with `maxDuration` 300
+and 13 Europe/Vienna path schedules spaced 20 min apart, `.vercelignore` for private
+files. A fresh Python 3.12.3 venv built only from `requirements.txt` imported
+`api/index.py` from outside the repository and served health/cron requests on
+SQLite; CI gained a `vercel-bundle` job doing the same.
+
+Observed: Ruff passed; SQLite mode **374 passed, 13 skipped**; Postgres mode
+(local PostgreSQL 16.15) **387 passed**. Not verified: a real Vercel build and its
+Python dependency resolution, schedule delivery and the Bearer header on path
+targets, Neon pooled connections, Telegram webhook delivery, Gmail refresh from
+the env token, real stage durations against live sources.
+
 ## Wave 1 merged: M1 Postgres + M2 ATS + M3/M4 agents — 2026-12-18
 
 Wave 1 branches are merged on the M1 repository layer. The M3/M4 tables

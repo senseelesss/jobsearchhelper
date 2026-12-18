@@ -14,6 +14,19 @@ and must not be scheduled alongside it.
 The first command reads the last N days of Gmail alerts, extracts individual jobs,
 removes tracking parameters, deduplicates them by source ID, and stores them in SQLite.
 
+## Vercel application — 2026-12-18 (M5/M6, not deployed yet)
+
+`api/index.py` serves a FastAPI app for Vercel Functions (Python 3.12, 300 s):
+`/api/cron/{collect,screen,score,crew,digest,maintenance}` (Bearer `CRON_SECRET`),
+the Telegram webhook `/api/telegram`, `/api/health` (200/503 for an uptime
+monitor), `/api/status` and signed `/api/export.xlsx` links. Vercel Schedules in
+`vercel.json` run the stages in Europe/Vienna time against Postgres (Neon,
+`DATABASE_URL`). Stages are resumable and idempotent; the same code runs locally
+with `job-radar stage <name>`. Vercel installs `requirements.txt` (kept identical to
+the `pyproject.toml` dependencies). Details, variables and the schedule:
+[OPERATIONS.md](docs/OPERATIONS.md#serverless-operation-vercel). Nothing has been
+deployed or verified live; `daily`/`crew` keep working locally.
+
 ## Company career boards — 2026-12-18 (M2)
 
 `daily` also collects a watchlist of company boards (Greenhouse, Lever, Ashby,
@@ -139,10 +152,11 @@ The first run opens a browser for Google authorization and creates
 Local runs keep using SQLite files (`data/jobs.db`, or `--database` for
 `daily`/`crew`/`application-set`). Setting `DATABASE_URL=postgresql://...` (or
 `postgres://...`) switches every command to Postgres, e.g. Neon for the Vercel
-deployment. Postgres support is an optional extra:
+deployment. psycopg is a regular dependency (the `postgres` extra remains as an
+alias):
 
 ```bash
-pip install -e ".[dev,postgres]"
+pip install -e ".[dev]"
 export DATABASE_URL='postgresql://user:password@host/dbname?sslmode=require'
 ```
 
