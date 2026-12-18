@@ -13,3 +13,4 @@ secrets/*
 !secrets/.gitkeep
 outputs/
 *.egg-info/
+.claude/worktrees/
