@@ -30,10 +30,18 @@ def export_link(base_url: str, key: bytes, now: float, ttl: int = LINK_TTL_SECON
 
 
 def verify(key: bytes, expires: str, signature: str, now: float) -> bool:
-    try:
-        moment = int(expires)
-    except (TypeError, ValueError):
+    """Constant-time check of an unexpired link; any malformed input is simply invalid.
+
+    A valid link can be reused until it expires (it is a bearer capability); rotate
+    EXPORT_SIGNING_KEY (or CRON_SECRET when it is the source) to revoke all links.
+    """
+    expires, signature = str(expires or ""), str(signature or "")
+    if not (expires.isascii() and expires.isdigit() and len(expires) <= 12):
         return False
+    if not (signature.isascii() and len(signature) == 64):
+        return False
+    moment = int(expires)
     if not now < moment <= now + MAX_TTL_SECONDS:
         return False
-    return hmac.compare_digest(sign(key, moment), str(signature or ""))
+    # Bytes, not str: compare_digest raises TypeError for non-ASCII str input.
+    return hmac.compare_digest(sign(key, moment).encode(), signature.encode())

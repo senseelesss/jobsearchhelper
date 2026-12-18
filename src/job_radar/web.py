@@ -5,6 +5,7 @@ Thin by design: authentication and HTTP mapping live here, all behaviour lives i
 """
 
 import hmac
+import json
 import tempfile
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,9 @@ from job_radar.logs import log_event
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 NO_STORE = {"Cache-Control": "no-store"}
+# Telegram updates for callbacks and commands are a few KB; refuse anything larger
+# before parsing (Vercel itself caps request bodies at 4.5 MB).
+MAX_WEBHOOK_BYTES = 64 * 1024
 
 
 def _same(left: str, right: str) -> bool:
@@ -82,6 +86,12 @@ def create_app(
 
     app = FastAPI(title="Job Radar", docs_url=None, redoc_url=None, openapi_url=None)
 
+    @app.exception_handler(Exception)
+    async def unexpected(_request: Request, error: Exception) -> JSONResponse:
+        # Never return exception text or tracebacks; the type is enough for the logs.
+        log_event("http_error", error=error_label(error))
+        return _json(500, {"error": "internal error"})
+
     def settings() -> Settings:
         return settings_factory()
 
@@ -91,7 +101,8 @@ def create_app(
         return JobRepository(deps.database)
 
     @app.get("/api/health")
-    def health() -> JSONResponse:
+    def health(request: Request) -> JSONResponse:
+        """Public: status and failing check names only. Bearer CRON_SECRET: full checks."""
         from job_radar.health import evaluate_health
 
         try:
@@ -101,8 +112,12 @@ def create_app(
                 result = evaluate_health(repo, deps.now(), config.ai_daily_budget_usd)
         except Exception as error:
             log_event("health", status="unavailable", error=error_label(error))
-            return _json(503, {"status": "unavailable", "checks": {"database": {"ok": False}}})
-        return _json(200 if result["status"] == "ok" else 503, result)
+            return _json(503, {"status": "unavailable", "failing": ["database"]})
+        code = 200 if result["status"] == "ok" else 503
+        if config.cron_secret and _bearer_ok(request, config.cron_secret):
+            return _json(code, result)
+        failing = sorted(name for name, check in result["checks"].items() if not check["ok"])
+        return _json(code, {"status": result["status"], "failing": failing})
 
     @app.api_route("/api/cron/{stage}", methods=["GET", "POST"])
     def cron(stage: str, request: Request) -> JSONResponse:
@@ -139,16 +154,28 @@ def create_app(
     @app.post("/api/telegram")
     async def telegram_webhook(request: Request) -> JSONResponse:
         config = settings()
-        if not config.telegram_webhook_secret or not config.telegram_chat_id:
+        if not (
+            config.telegram_webhook_secret and config.telegram_chat_id
+            and config.telegram_bot_token
+        ):
+            # 503 before claiming the update: Telegram keeps retrying until it is fixed.
             return _json(503, {"error": "Telegram webhook is not configured"})
         header = request.headers.get("x-telegram-bot-api-secret-token", "")
         if not _same(header, config.telegram_webhook_secret):
             return _json(401, {"error": "unauthorized"})
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:
+            return _json(413, {"error": "payload too large"})
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_WEBHOOK_BYTES:
+                return _json(413, {"error": "payload too large"})
         try:
-            update = await request.json()
+            update = json.loads(body)
         except Exception:
             return _json(200, {"ok": True, "ignored": "malformed"})
-        if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
+        if not isinstance(update, dict) or type(update.get("update_id")) is not int:
             return _json(200, {"ok": True, "ignored": "malformed"})
         kind, chat = _update_chat(update)
         if kind == "other":

@@ -20,7 +20,7 @@ from job_radar.availability import group_expired, is_expired
 from job_radar.errors import error_label
 
 SCORE_PROMPT_VERSION = "candidate-score-v3-hours-independent"
-DRAFT_PROMPT_VERSION = "application-draft-v1"
+DRAFT_PROMPT_VERSION = "application-draft-v2-untrusted-vacancy"
 APPLICATION_RECOMMENDATIONS = {"strong_apply", "apply", "review"}
 
 

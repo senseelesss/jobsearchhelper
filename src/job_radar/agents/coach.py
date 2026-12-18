@@ -59,10 +59,11 @@ def search_urls(keywords: str) -> list[tuple[str, str]]:
         (
             "linkedin",
             "https://www.linkedin.com/jobs/search/?keywords="
-            + quote(keywords)
+            + quote(keywords, safe="")
             + "&location=Vienna%2C%20Austria&f_E=1%2C2&f_TPR=r604800",
         ),
-        ("karriere", f"https://www.karriere.at/jobs/{quote(slug)}/wien"),
+        # safe="": model output must never add path segments ("../").
+        ("karriere", f"https://www.karriere.at/jobs/{quote(slug, safe='')}/wien"),
     ]
 
 

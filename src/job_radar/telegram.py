@@ -265,12 +265,20 @@ def render_card(row: dict[str, Any], status: str = "delivered") -> str:
     return _truncate("\n".join(lines), CARD_LIMIT)
 
 
+def _button_url(value: Any) -> str:
+    """Only public HTTPS/HTTP links become URL buttons (Telegram rejects the rest)."""
+    url = str(value or "")
+    return url if url.startswith(("https://", "http://")) and len(url) <= 2048 else ""
+
+
 def card_keyboard(row: dict[str, Any]) -> dict[str, Any]:
     semantic_key = str(row["semantic_key"])
+    url = _button_url(row["url"])
+    first_row = [{"text": "Open vacancy", "url": url}] if url else []
     return {
         "inline_keyboard": [
             [
-                {"text": "Open vacancy", "url": row["url"]},
+                *first_row,
                 {
                     "text": "Cover letter",
                     "callback_data": f"cover:{semantic_key}",

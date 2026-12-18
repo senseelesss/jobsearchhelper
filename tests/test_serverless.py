@@ -366,7 +366,8 @@ def test_daily_budget_stops_scoring_and_alerts_once(tmp_path):
 def test_health_reports_collect_freshness_failures_and_unknown_deliveries(harness):
     client = harness.client()
     first = client.get("/api/health")
-    assert first.status_code == 503 and first.json()["checks"]["collect"]["ok"] is False
+    assert first.status_code == 503 and first.json() == {"status": "degraded", "failing": ["collect"]}
+    assert client.get("/api/health", headers=AUTH).json()["checks"]["collect"]["ok"] is False
     harness.stage("collect")
     healthy = client.get("/api/health")
     assert healthy.status_code == 200, healthy.json()
@@ -375,13 +376,13 @@ def test_health_reports_collect_freshness_failures_and_unknown_deliveries(harnes
         assert private not in text
     # Stage timestamps are wall-clock; move the health clock relative to them.
     harness.clock.moment = datetime.now(timezone.utc) + timedelta(hours=37)
-    stale = client.get("/api/health").json()
+    stale = client.get("/api/health", headers=AUTH).json()
     assert stale["status"] == "degraded" and not stale["checks"]["collect"]["ok"]
     harness.clock.moment = MORNING
     with harness.repository() as repository:
         repository.reserve_notification("daily:x:y", "{}")
         repository.mark_notification_unknown("daily:x:y")
-    unknown = client.get("/api/health")
+    unknown = client.get("/api/health", headers=AUTH)
     assert unknown.status_code == 503
     assert unknown.json()["checks"]["telegram_outbox"]["unknown_deliveries"] == 1
 
@@ -390,9 +391,9 @@ def test_stage_failing_twice_degrades_health_and_alerts_once_per_day(harness):
     harness.collector.fail = {"python-vienna"}
     client = harness.client()
     assert client.post("/api/cron/collect", headers=AUTH).status_code == 500
-    assert client.get("/api/health").json()["checks"]["stages"]["ok"] is True
+    assert client.get("/api/health", headers=AUTH).json()["checks"]["stages"]["ok"] is True
     second = client.post("/api/cron/collect", headers=AUTH).json()
-    health = client.get("/api/health")
+    health = client.get("/api/health", headers=AUTH)
     assert health.status_code == 503
     assert health.json()["checks"]["stages"]["failed_twice"] == ["collect"]
     assert second["alerts"]["stage_failed:collect"] == "sent"
@@ -415,14 +416,23 @@ def test_gmail_invalid_grant_is_a_health_signal_and_alert(harness):
     assert result["status"] == "partial"  # The saved search still ran.
     assert result["alerts"]["gmail_invalid_grant"] == "sent"
     health = harness.client().get("/api/health")
-    assert health.status_code == 503 and health.json()["checks"]["gmail"]["ok"] is False
+    assert health.status_code == 503 and health.json()["failing"] == ["gmail"]
     harness.emails = lambda limit: iter(())
     harness.clock.moment = MORNING + timedelta(hours=12)
     harness.stage("collect")
     assert harness.client().get("/api/health").status_code == 200
 
 
+def test_weekly_telegram_backup_is_opt_in(harness):
+    assert StageOptions().telegram_backup is False
+    assert StageOptions.from_env({"JOB_RADAR_TELEGRAM_BACKUP": "true"}).telegram_backup
+    harness.stage("collect")
+    assert harness.stage("maintenance")["backup"] == "disabled"
+    assert harness.telegram.documents == []
+
+
 def test_maintenance_sends_weekly_gzip_backup_once_per_week(harness):
+    harness.options = replace(harness.options, telegram_backup=True)
     harness.stage("collect")
     first = harness.stage("maintenance")
     assert first["backup"] == "sent"
