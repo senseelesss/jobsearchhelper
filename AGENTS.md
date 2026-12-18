@@ -8,6 +8,7 @@ enrichment, cached AI scoring, drafts, Telegram review, storage, and export.
 The next milestone is reliable multi-source collection. Read `docs/MVP_AUDIT.md`,
 `docs/ARCHITECTURE.md`, `docs/MVP_V1.md`, and `docs/SOURCES.md`; target architecture is explicitly
 distinguished from implemented behavior.
+The Vercel production MVP scope and stages are in `docs/MVP.md` (source of truth).
 Read `docs/PROGRESS.md` for verified live runs and current checkpoint status.
 Read `docs/PRODUCTION_AUDIT.md` and `docs/PRODUCTION_RUNBOOK.md` for the launch
 checkpoint. Production uses `daily`, not the legacy email-only `run`/`telegram-send`.
