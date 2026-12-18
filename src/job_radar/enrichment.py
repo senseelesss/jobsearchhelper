@@ -61,10 +61,11 @@ def _fetch(
 ) -> EnrichmentResult:
     fetched_at = _now()
     try:
+        # Resolve the adapter first: sources without a detail parser (e.g. ATS
+        # boards, whose descriptions arrive with the listing) cost no request.
+        adapter = adapter_for(str(row["source"]))
         response = client.get(str(row["url"]))
-        parsed = adapter_for(str(row["source"])).parse(
-            response.body, response.status_code
-        )
+        parsed = adapter.parse(response.body, response.status_code)
     except (RuntimeError, ValueError) as error:
         return EnrichmentResult(
             description="",

@@ -1,6 +1,7 @@
 # Job Radar
 
-Vacancy collector for Gmail alerts and direct LinkedIn/karriere.at searches.
+Vacancy collector for Gmail alerts, direct LinkedIn/karriere.at searches and
+company career boards (ATS APIs).
 
 Production launch checkpoint (2026-11-05): local collection, two real AI scores,
 Telegram acknowledgement and restart replay are verified. Ubuntu hosting and
@@ -12,6 +13,16 @@ and must not be scheduled alongside it.
 
 The first command reads the last N days of Gmail alerts, extracts individual jobs,
 removes tracking parameters, deduplicates them by source ID, and stores them in SQLite.
+
+## Company career boards — 2026-12-18 (M2)
+
+`daily` also collects a watchlist of company boards (Greenhouse, Lever, Ashby,
+SmartRecruiters, Recruitee, Personio) through their official public job-board
+APIs, with full descriptions and a Vienna/Austria/remote geography prefilter.
+Copy `companies.example.yaml` to `data/companies.yaml`, check each board with
+`job-radar ats-verify --ats <ats> --slug <slug>`, and see
+[OPERATIONS.md](docs/OPERATIONS.md#company-career-boards-ats-watchlist). Live checks
+against real boards are still pending.
 
 ## Autopilot with an agent crew — 2026-12-18
 

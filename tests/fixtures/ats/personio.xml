@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<workzag-jobs>
+  <position>
+    <id>1500001</id>
+    <subcompany>Example Labs GmbH</subcompany>
+    <office>Wien</office>
+    <additionalOffices><office>Graz</office></additionalOffices>
+    <department>IT</department>
+    <recruitingCategory>Engineering</recruitingCategory>
+    <name>Werkstudent Backend (Python)</name>
+    <jobDescriptions>
+      <jobDescription>
+        <name>Deine Aufgaben</name>
+        <value><![CDATA[<ul><li>REST APIs bauen</li><li>Automatisierung</li></ul>]]></value>
+      </jobDescription>
+      <jobDescription>
+        <name>Dein Profil</name>
+        <value><![CDATA[<p>Studium der Informatik &amp; Python-Kenntnisse.</p>]]></value>
+      </jobDescription>
+    </jobDescriptions>
+    <employmentType>permanent</employmentType>
+    <seniority>student</seniority>
+    <schedule>part-time</schedule>
+    <createdAt>2026-12-03T07:45:00+00:00</createdAt>
+  </position>
+  <position>
+    <id>1500002</id>
+    <office>München</office>
+    <department>Operations</department>
+    <name>Lagerist</name>
+    <jobDescriptions>
+      <jobDescription><name>Aufgaben</name><value><![CDATA[<p>Lager.</p>]]></value></jobDescription>
+    </jobDescriptions>
+    <createdAt>2026-12-04T07:45:00+00:00</createdAt>
+  </position>
+</workzag-jobs>

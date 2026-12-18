@@ -243,3 +243,27 @@ Remaining acceptance: user review of Excel import and real Telegram delivery,
 deployment to a chosen persistent host, restore/off-host monitoring setup and a
 seven-day unattended run. Source-query cursor resume and more conservative fuzzy
 repost matching remain future work. Automatic application submission is absent.
+
+## M2 — company career boards via official ATS APIs — 2026-12-18
+
+Implemented `sources/ats.py` (Greenhouse, Lever incl. EU instance, Ashby,
+SmartRecruiters with bounded pagination, Recruitee, Personio XML), the
+`companies.py` watchlist (`data/companies.yaml`, max 100 enabled), `daily`
+integration (each board is an independent `ats://` source with its own status) and
+`ats-verify`. Descriptions arrive with the listing; enrichment now resolves the
+detail adapter before any request, so board rows cost no detail fetch and keep
+their text on refresh. `ingest_observations` reads the job table once per batch
+instead of once per described item.
+
+Verification: synthetic fixtures for every ATS (normal, empty, schema-changed,
+malformed, HTTP 401/403/404/429/503, transport error, cross-host redirect, geo
+filter, HTML-to-text, tracking parameters, company-scoped IDs, XML entity
+rejection), idempotent replay through `ingest_observations` (10 inserted, then
+0 inserted / 0 changed / 10 unchanged) and a `daily_cycle` run with two working
+boards and one 404 board. **305 tests passed** (189 before, 116 new) and Ruff
+passed.
+
+Not verified: no real ATS host was reachable from the development sandbox, so no
+live board was fetched. Run `ats-verify` on a few real boards before enabling
+them; record the result here and add a fixture for any response that differs
+from the documented schema.

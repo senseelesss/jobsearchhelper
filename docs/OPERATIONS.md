@@ -79,6 +79,30 @@ Already collected records survive a later-page failure. Empty, blocked, expired
 detail, rate-limited, malformed-layout and transient failures remain distinct.
 No complete crawl or vacancy closure is inferred from a bounded scan.
 
+## Company career boards (ATS watchlist)
+
+Employers using Greenhouse, Lever, Ashby, SmartRecruiters, Recruitee or Personio
+publish their openings through official public job-board APIs, with full
+descriptions (SmartRecruiters: snippets only). Probe a board first; nothing is
+written to the database:
+
+```bash
+./bin/job-radar ats-verify --ats greenhouse --slug <slug>
+./bin/job-radar ats-verify --ats lever --slug <slug> --instance eu --json
+```
+
+It prints the status, total postings, the number kept by the geography prefilter
+(Vienna/Austria/remote/unknown), three sample titles and exits nonzero for
+`failed`, `blocked` or `rate_limited`. Then copy `companies.example.yaml` to
+`data/companies.yaml` and add verified boards (`name`, `ats`, `slug`, optional
+`enabled`, Lever-only `instance: eu`; at most 100 enabled). `daily` reads it by
+default (`--companies PATH` to override). A missing file means no boards; an
+invalid file is reported as `Company configuration: ...` while saved searches and
+email still run. Each board is an independent source in `report.sources`, named
+`{ats}:{slug}` (for example `greenhouse:examplelabs`), and is fetched over plain
+HTTP even when `--transport playwright` is used for searches. Details and failure
+semantics: [SOURCES.md](SOURCES.md#company-career-boards-m2-implemented).
+
 ## Test email and direct collection together
 
 Authorize Gmail first with the existing interactive `backfill --dry-run`. If using

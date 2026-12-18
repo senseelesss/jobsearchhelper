@@ -122,7 +122,13 @@ def _daily(args, settings):
         searches = []
         initial_errors.append(f"Search configuration: {error_label(error)}")
     client = PlaywrightClient() if args.transport == "playwright" else HttpClient(15, 2, 1)
+    boards = _load_boards(Path(args.companies), initial_errors)
+    board_client = HttpClient(15, 1, 1)  # Official JSON/XML APIs never need a browser.
+    boards_by_url = {board.url: board.company for board in boards}
     def collector(url):
+        if url in boards_by_url:
+            from job_radar.sources.ats import collect_board
+            return collect_board(board_client, boards_by_url[url])
         return collect_search(client, url, limit=args.limit, max_pages=args.pages, details=args.details)
     def email_fetcher():
         from job_radar.gmail import gmail_service, fetch_messages
@@ -152,7 +158,7 @@ def _daily(args, settings):
     if args.telegram and (not settings.telegram_bot_token or not settings.telegram_chat_id):
         initial_errors.append("Telegram configuration missing; run telegram-connect")
     result = daily_cycle(
-        Path(args.database), searches, collector,
+        Path(args.database), [*searches, *boards], collector,
         fetch_emails=None if args.no_email else email_fetcher,
         provider=provider, profile=profile, score_limit=args.score_limit,
         telegram=TelegramApiClient(settings.telegram_bot_token)
@@ -167,6 +173,44 @@ def _daily(args, settings):
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] != "success":
+        raise SystemExit(1)
+
+
+def _load_boards(path, initial_errors):
+    """Company boards for daily; a missing watchlist simply means no boards."""
+    from job_radar.companies import board_sources, load_companies
+    from job_radar.errors import error_label
+    if not path.exists():
+        return []
+    try:
+        return board_sources(load_companies(path))
+    except Exception as error:
+        initial_errors.append(f"Company configuration: {error_label(error)}")
+        return []
+
+
+def _ats_verify(args):
+    from job_radar.companies import Company
+    from job_radar.http import HttpClient
+    from job_radar.sources.ats import verify_board
+    board = Company(args.name or args.slug, args.ats, args.slug, True, args.instance or "")
+    result = verify_board(HttpClient(15, 1, 1), board)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"ATS {result['board']}: status={result['status']}; "
+            f"postings={result['total_postings']}; "
+            f"vienna_austria_remote_or_unknown={result['relevant_postings']}; "
+            f"full_descriptions={result['with_full_description']}"
+        )
+        for title in result["sample_titles"]:
+            print(f"  - {title}")
+        for warning in result["warnings"]:
+            print(f"  note: {warning}")
+        if result["error"]:
+            print(f"  error: {result['error']}")
+    if not result["ok"]:
         raise SystemExit(1)
 
 
@@ -814,6 +858,15 @@ def parser() -> argparse.ArgumentParser:
                        help="Retry failed scores only; same paid-call limit applies")
     daily.add_argument("--telegram", action="store_true", help="Send a daily digest to the configured chat")
     daily.add_argument("--import-xlsx", help="Import explicit status edits before collection")
+    daily.add_argument("--companies", default="data/companies.yaml",
+                       help="Company ATS board watchlist; a missing file means no boards")
+    ats_verify = commands.add_parser("ats-verify", help="Probe one company ATS job board")
+    ats_verify.add_argument("--ats", required=True, choices=(
+        "greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "personio"))
+    ats_verify.add_argument("--slug", required=True)
+    ats_verify.add_argument("--instance", choices=("eu",), help="Lever EU instance")
+    ats_verify.add_argument("--name", help="Display name (default: slug)")
+    ats_verify.add_argument("--json", action="store_true", help="Print the full JSON summary")
     crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach")
     crew.add_argument("--database", default="data/mvp-v1-test.db")
     crew.add_argument("--searches", default="data/searches.yaml")
@@ -915,6 +968,8 @@ def main() -> None:
         _application_set(args)
     elif args.command == "scrape":
         _scrape(args)
+    elif args.command == "ats-verify":
+        _ats_verify(args)
     elif args.command == "backfill":
         _backfill(args, settings)
     elif args.command == "export":

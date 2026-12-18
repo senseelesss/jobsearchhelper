@@ -1,0 +1,36 @@
+{
+  "jobs": [
+    {
+      "id": 4001001,
+      "title": "Junior Backend Engineer (Python)",
+      "absolute_url": "https://boards.greenhouse.io/examplelabs/jobs/4001001?gh_src=newsletter&utm_source=feed",
+      "location": {"name": "Vienna, Austria"},
+      "offices": [{"id": 1, "name": "Vienna", "location": "Vienna, Austria"}],
+      "departments": [{"id": 10, "name": "Engineering"}],
+      "updated_at": "2026-12-10T09:00:00-05:00",
+      "first_published": "2026-12-01T08:30:00-05:00",
+      "content": "&lt;p&gt;We build &lt;strong&gt;APIs&lt;/strong&gt; for logistics.&lt;/p&gt;&lt;h3&gt;Your tasks&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;Python services&lt;/li&gt;&lt;li&gt;Integrations &amp;amp; automation&lt;/li&gt;&lt;/ul&gt;&lt;p&gt;Hybrid work in Wien.&lt;/p&gt;"
+    },
+    {
+      "id": 4001002,
+      "title": "Data Engineering Intern",
+      "absolute_url": "https://www.example.org/careers?gh_jid=4001002&gh_src=abc",
+      "location": {"name": "Remote - EMEA"},
+      "offices": [],
+      "departments": [{"id": 11, "name": "Data"}],
+      "updated_at": "2026-12-11T09:00:00Z",
+      "content": "&lt;p&gt;Work with data pipelines.&lt;/p&gt;"
+    },
+    {
+      "id": 4001003,
+      "title": "Account Executive",
+      "absolute_url": "https://boards.greenhouse.io/examplelabs/jobs/4001003",
+      "location": {"name": "New York, NY"},
+      "offices": [{"id": 2, "name": "New York", "location": "New York, NY, United States"}],
+      "departments": [{"id": 12, "name": "Sales"}],
+      "updated_at": "2026-12-12T09:00:00Z",
+      "content": "&lt;p&gt;Sell things.&lt;/p&gt;"
+    }
+  ],
+  "meta": {"total": 3}
+}
