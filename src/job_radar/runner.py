@@ -1,4 +1,6 @@
 import fcntl
+import hashlib
+import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +20,7 @@ from job_radar.matching import (
 )
 from job_radar.models import EmailMessage, Job
 from job_radar.parsers import parse_email
+from job_radar.db import is_postgres_url
 from job_radar.storage import JobRepository
 from job_radar.availability import group_expired
 from job_radar.telegram import TelegramTransport, send_cards
@@ -46,6 +49,15 @@ class RunLock:
         if self.file is not None:
             fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
             self.file.close()
+
+
+def run_lock_path(database: Path | str) -> Path:
+    """Host-local lock file guarding one pipeline run per database."""
+    if isinstance(database, str) and is_postgres_url(database):
+        digest = hashlib.sha256(database.encode()).hexdigest()[:16]
+        return Path(tempfile.gettempdir()) / f"job-radar-{digest}.run.lock"
+    database = Path(database)
+    return database.with_suffix(database.suffix + ".run.lock")
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +115,7 @@ def _active_semantic_keys(repository: JobRepository) -> set[str]:
 
 
 def run_pipeline(
-    database_path: Path,
+    database_path: Path | str,
     options: RunOptions,
     dependencies: RunDependencies,
 ) -> RunReport:
@@ -127,7 +139,7 @@ def run_pipeline(
     }
     errors: list[str] = []
     cost = 0.0
-    lock_path = database_path.with_suffix(database_path.suffix + ".run.lock")
+    lock_path = run_lock_path(database_path)
     with RunLock(lock_path), JobRepository(database_path) as repository:
         run_id = repository.start_run(
             options.days, options.dry_run, options.no_telegram

@@ -53,8 +53,18 @@ def validate_search_url(url: str, name: str = "") -> SavedSearch:
     return SavedSearch(name or source, source, clean)
 
 
-def load_searches(path: Path) -> list[SavedSearch]:
-    data = yaml.safe_load(path.read_text())
+def load_searches(path: Path, repository=None) -> list[SavedSearch]:
+    """Read saved searches from YAML, or the database copy when the file is absent."""
+    if repository is not None and not path.exists():
+        data = repository.config_value("searches")
+        if data is None:
+            raise ValueError("No searches file and no searches in the database; run config-push")
+    else:
+        data = yaml.safe_load(path.read_text())
+    return parse_searches(data)
+
+
+def parse_searches(data) -> list[SavedSearch]:
     if not isinstance(data, dict) or not isinstance(data.get("searches"), list):
         raise ValueError("Expected a YAML mapping with a searches list")
     searches = []

@@ -4,6 +4,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from job_radar.db import is_postgres_url
+
 
 @dataclass(frozen=True, slots=True)
 class Settings:
@@ -24,13 +26,26 @@ class Settings:
     openai_max_retries: int = 0
     openai_max_output_tokens: int = 1200
     openai_max_input_bytes: int = 48000
+    database_url: str = ""
+
+    @property
+    def database(self) -> Path | str:
+        """Postgres URL when DATABASE_URL is set, otherwise the SQLite path."""
+        return self.database_url or self.database_path
 
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv(".env", override=False)
         load_dotenv("data/.env", override=False)
+        database = os.getenv("JOB_RADAR_DB", "data/jobs.db")
+        database_url = os.getenv("DATABASE_URL", "").strip()
+        if is_postgres_url(database):
+            database_url, database = database_url or database.strip(), "data/jobs.db"
+        if database_url and not is_postgres_url(database_url):
+            raise ValueError("DATABASE_URL must start with postgres:// or postgresql://")
         return cls(
-            database_path=Path(os.getenv("JOB_RADAR_DB", "data/jobs.db")),
+            database_url=database_url,
+            database_path=Path(database),
             credentials_path=Path(
                 os.getenv("JOB_RADAR_CREDENTIALS", "secrets/credentials.json")
             ),

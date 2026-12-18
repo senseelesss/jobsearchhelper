@@ -117,6 +117,36 @@ In Google Cloud:
 The first run opens a browser for Google authorization and creates
 `secrets/token.json`. Both files are ignored by Git.
 
+### Database: SQLite (default) or Postgres
+
+Local runs keep using SQLite files (`data/jobs.db`, or `--database` for
+`daily`/`crew`/`application-set`). Setting `DATABASE_URL=postgresql://...` (or
+`postgres://...`) switches every command to Postgres, e.g. Neon for the Vercel
+deployment. Postgres support is an optional extra:
+
+```bash
+pip install -e ".[dev,postgres]"
+export DATABASE_URL='postgresql://user:password@host/dbname?sslmode=require'
+```
+
+`--database` accepts either a SQLite path or a Postgres URL and wins over
+`DATABASE_URL`. Tables and additive migrations are created automatically on both
+backends. Never commit a database URL; keep it in `.env` or the host's secret store.
+
+Private configuration can live in the database instead of local files, which is
+how a serverless deployment reads it:
+
+```bash
+job-radar config-push --kind profile --file data/candidate_profile.yaml
+job-radar config-push --kind searches --file data/searches.yaml
+job-radar config-push --kind companies --file data/companies.yaml
+job-radar config-show --kind profile   # prints keys and counts, never values
+```
+
+When `data/candidate_profile.yaml` or the `--searches` file is absent, commands
+read the stored copy; an existing file always wins. `daily` backups are SQLite
+copies for SQLite and JSON exports of every table for Postgres.
+
 ## 2. Collect The Last 10 Days
 
 ```bash
@@ -354,6 +384,16 @@ pytest
 ruff check .
 job-radar --help
 ```
+
+To run the same suite against a real Postgres server (each test gets its own
+temporary schema, dropped at the end), install the `postgres` extra and set:
+
+```bash
+JOB_RADAR_TEST_DATABASE_URL=postgresql://user:password@localhost/jobradar_test pytest
+```
+
+Tests that use the `backend_database` fixture run on both backends in one session;
+their Postgres cases are skipped when the variable is unset. CI runs both modes.
 
 Read `AGENTS.md` before asking Codex to modify the project. A good first Codex task is:
 

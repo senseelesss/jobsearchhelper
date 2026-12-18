@@ -9,7 +9,7 @@ from job_radar.errors import error_label
 
 
 def run_crew(
-    database: Path,
+    database: Path | str,
     *,
     provider=None,
     profile=None,
@@ -32,7 +32,7 @@ def run_crew(
     from job_radar.agents.inbox import inbox_agent
     from job_radar.agents.outbox import ensure_schema
     from job_radar.agents.writer import writer_agent
-    from job_radar.runner import RunLock
+    from job_radar.runner import RunLock, run_lock_path
     from job_radar.storage import JobRepository
 
     def progress(message):
@@ -41,7 +41,7 @@ def run_crew(
 
     report = {"started_at": datetime.now(timezone.utc).isoformat(), "errors": []}
     with (
-        RunLock(database.with_suffix(database.suffix + ".run.lock")),
+        RunLock(run_lock_path(database)),
         JobRepository(database) as repository,
     ):
         ensure_schema(repository)

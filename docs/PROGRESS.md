@@ -3,6 +3,34 @@
 As of 2026-11-05. This file records observed results separately from the target
 architecture. No claim of full unattended V1 completion is made.
 
+## M1 — Postgres + SQLite repository — 2026-12-18
+
+`JobRepository` accepts a SQLite path (unchanged raw `sqlite3` connection) or a
+`postgres://`/`postgresql://` URL (`DATABASE_URL`, psycopg 3 via the `postgres`
+extra). `src/job_radar/db.py` holds the only placeholder/dialect translation: a
+sqlite3-like adapter (implicit transactions before writes, rows by index and name),
+DDL type mapping (identity, BIGINT, DOUBLE PRECISION, `TEXT COLLATE "C"` so ordering
+matches SQLite) and SQLite-format `CURRENT_TIMESTAMP` text. All tables, indexes and
+additive migrations run on both; schema setup takes an advisory lock. Raw SQL in
+`daily.py`, `backups.py` and `agents/` moved into named repository methods
+(`INSERT OR IGNORE/REPLACE` became `ON CONFLICT`); `agent_seen` joined the main
+schema. New `app_config` table with `get_config`/`set_config`, CLI
+`config-push`/`config-show` (structure only), and DB fallback for profile and
+searches when the file is absent. Postgres backups are JSON exports of all tables.
+
+Verified locally on PostgreSQL 16.15: SQLite mode **201 passed, 9 skipped**
+(Postgres cases of the new dual-backend tests); Postgres mode
+(`JOB_RADAR_TEST_DATABASE_URL`, every test on its own schema) **210 passed**, of
+which 3 `sqlite_only` tests (PRAGMA/legacy-file migration) stay on SQLite. The same
+210 passed on an ICU `en-US` collation database. Replay of identical direct and
+email observations on Postgres: 0 inserted, 0 changed, 3 unchanged, no new
+observation rows; a repeated `daily` cycle: 0 inserted, 0 changed. Eight parallel
+processes initializing one fresh schema and writing the ledger finished without
+errors (revision 8). Ruff passed. CI gained a `test-postgres` job with a Postgres 16
+service. No network calls to job sites, Telegram or AI were made. Not yet verified:
+a live Neon database and the pooled (PgBouncer) endpoint; prepared statements are
+disabled for that case.
+
 ## Production launch checkpoint — 2026-11-05
 
 Minimal hardening adds cross-day vacancy alert identities, isolated score/config

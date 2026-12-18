@@ -13,7 +13,7 @@ from job_radar.errors import error_label
 from job_radar.exporting import semantic_groups
 from job_radar.ingestion import ingest_observations
 from job_radar.parsers import parse_email
-from job_radar.runner import RunLock
+from job_radar.runner import RunLock, run_lock_path
 from job_radar.screening import load_rules
 from job_radar.storage import JobRepository
 from job_radar.work_hours import assess_hours
@@ -62,25 +62,15 @@ def _reviewable(row):
 def _already_alerted(repository, row, chat_hash):
     # Both native identities and the current semantic identity survive canonical switches.
     for key in row["source_keys"]:
-        if repository.connection.execute(
-            """SELECT 1 FROM daily_alert_items a JOIN notification_outbox n
-            ON n.notification_key=a.notification_key
-            WHERE a.chat_hash=? AND (a.dedupe_key=? OR a.semantic_key=?)
-            AND n.status IN ('sent', 'unknown') LIMIT 1""",
-            (chat_hash, key, row["semantic_key"]),
-        ).fetchone():
+        if repository.daily_item_alerted(chat_hash, key, row["semantic_key"]):
             return True
     legacy = repository.telegram_delivery(row["semantic_key"])
     if legacy and legacy["delivery_status"] in {"delivered", "applied", "skipped"}:
         return True
     # Upgrade compatibility: older daily digests stored text but no item identities.
     urls = {row["url"], *row["alternate_source_urls"]}
-    for old in repository.connection.execute(
-        "SELECT payload FROM notification_outbox WHERE notification_key LIKE ? "
-        "AND status IN ('sent', 'unknown')",
-        (f"daily:%:{chat_hash}",),
-    ):
-        if urls.intersection(json.loads(old[0]).get("text", "").splitlines()):
+    for old in repository.delivered_daily_payloads(chat_hash):
+        if urls.intersection(json.loads(old).get("text", "").splitlines()):
             return True
     return False
 
@@ -95,10 +85,7 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
     from job_radar.telegram import TelegramRejectedRequest
 
     chat_hash = hashlib.sha256(chat_id.encode()).hexdigest()[:16]
-    report["unknown_deliveries"] = repository.connection.execute(
-        "SELECT COUNT(*) FROM notification_outbox WHERE notification_key LIKE ? AND status='unknown'",
-        (f"daily:%:{chat_hash}",),
-    ).fetchone()[0]
+    report["unknown_deliveries"] = repository.unknown_daily_notifications(chat_hash)
     if report["unknown_deliveries"]:
         report["errors"].append("Unresolved Telegram delivery; inspect outbox before recovery")
     candidates = [row for row in rows if not _already_alerted(repository, row, chat_hash)]
@@ -150,62 +137,38 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
         return
     key = f"daily:{day}:{chat_hash}"
     # Reserve item identities and the immutable payload atomically before any remote call.
-    with repository.connection:
-        inserted = repository.connection.execute(
-            "INSERT OR IGNORE INTO notification_outbox(notification_key,payload,updated_at) "
-            "VALUES (?, ?, ?)",
-            (
-                key,
-                json.dumps(
-                    {
-                        "text": text,
-                        "reply_markup": {"inline_keyboard": buttons} if buttons else None,
-                    },
-                    ensure_ascii=False,
-                ),
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        ).rowcount
-        if inserted:
-            for row in selected:
-                for source_key in row["source_keys"]:
-                    repository.connection.execute(
-                        "INSERT OR REPLACE INTO daily_alert_items VALUES (?, ?, ?, ?)",
-                        (chat_hash, source_key, row["semantic_key"], key),
-                    )
-    pending = repository.connection.execute(
-        "SELECT * FROM notification_outbox WHERE notification_key=?",
-        (key,),
-    ).fetchone()
+    repository.reserve_notification(
+        key,
+        json.dumps(
+            {
+                "text": text,
+                "reply_markup": {"inline_keyboard": buttons} if buttons else None,
+            },
+            ensure_ascii=False,
+        ),
+        [
+            (chat_hash, source_key, row["semantic_key"])
+            for row in selected
+            for source_key in row["source_keys"]
+        ],
+    )
+    pending = repository.notification(key)
     if pending["status"] != "pending":
         report["telegram"] = pending["status"]
         report["telegram_sent_this_run"] = False
         if pending["status"] == "unknown":
             report["errors"].append("Prior Telegram send is unknown; inspect before recovery")
         return
-    repository.connection.execute(
-        "UPDATE notification_outbox SET status='unknown', updated_at=? WHERE notification_key=?",
-        (datetime.now(timezone.utc).isoformat(), key),
-    )
-    repository.connection.commit()
+    repository.mark_notification_unknown(key)
     try:
         payload = json.loads(pending["payload"])
         message_id = telegram.send_message(chat_id, payload["text"], payload["reply_markup"])
-        repository.connection.execute(
-            "UPDATE notification_outbox SET status='sent', message_id=?, updated_at=? "
-            "WHERE notification_key=?",
-            (message_id, datetime.now(timezone.utc).isoformat(), key),
-        )
-        repository.connection.commit()
+        repository.mark_notification_sent(key, message_id)
         report["telegram"] = "sent"
         report["telegram_sent_this_run"] = True
         report["alert_items"] = len((payload.get("reply_markup") or {}).get("inline_keyboard", []))
     except TelegramRejectedRequest:
-        repository.connection.execute(
-            "UPDATE notification_outbox SET status='pending' WHERE notification_key=?",
-            (key,),
-        )
-        repository.connection.commit()
+        repository.mark_notification_pending(key)
         report["errors"].append(
             "Telegram rejected delivery; fix configuration/rate limit and rerun"
         )
@@ -216,7 +179,7 @@ def _deliver(repository, report, rows, telegram, chat_id, day, output):
 
 
 def daily_cycle(
-    database: Path,
+    database: Path | str,
     searches,
     collect,
     *,
@@ -267,16 +230,11 @@ def daily_cycle(
     }
     output.mkdir(parents=True, exist_ok=True)
     with (
-        RunLock(database.with_suffix(database.suffix + ".run.lock")),
+        RunLock(run_lock_path(database)),
         JobRepository(database) as repository,
     ):
         # The shared lock proves no other pipeline run is active on this database.
-        repository.connection.execute(
-            "UPDATE run_history SET status='interrupted', ended_at=?, "
-            "error='Previous process stopped before completion' WHERE status='running'",
-            (datetime.now(timezone.utc).isoformat(),),
-        )
-        repository.connection.commit()
+        repository.interrupt_stale_runs()
         run_id = repository.start_run(10, False, telegram is None)
         report["run_id"] = run_id
         rows = []

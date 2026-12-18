@@ -1,6 +1,10 @@
 import sqlite3
 
+import pytest
+
 from job_radar.storage import JobRepository
+
+pytestmark = pytest.mark.sqlite_only
 
 
 def test_sqlite_reliability_pragmas_are_enabled(tmp_path) -> None:

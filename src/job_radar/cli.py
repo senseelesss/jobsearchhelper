@@ -7,6 +7,88 @@ from job_radar.config import Settings
 from job_radar.exporting import collapse_semantic
 from job_radar.storage import JobRepository
 
+DEFAULT_RUN_DATABASE = "data/mvp-v1-test.db"
+CONFIG_KINDS = ("profile", "searches", "companies")
+
+
+def _database(args, settings: Settings) -> Path | str:
+    """--database wins; otherwise DATABASE_URL; otherwise the local SQLite file."""
+    from job_radar.db import database_target
+
+    return database_target(args.database or settings.database_url or DEFAULT_RUN_DATABASE)
+
+
+def _profile(settings: Settings, database: Path | str | None = None) -> dict:
+    """Private profile from its file, or from the database config when the file is absent."""
+    from job_radar.candidate import load_candidate_profile
+
+    path = settings.candidate_profile_path
+    if path.exists():
+        return load_candidate_profile(path)
+    with JobRepository(database or settings.database) as repository:
+        return load_candidate_profile(path, repository)
+
+
+def _searches(path: Path, database: Path | str):
+    from job_radar.searches import load_searches
+
+    if path.exists():
+        return load_searches(path)
+    with JobRepository(database) as repository:
+        return load_searches(path, repository)
+
+
+def _config_document(kind: str, path: Path):
+    import yaml
+
+    from job_radar.searches import parse_searches
+
+    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if kind == "profile":
+        if not isinstance(value, dict) or not value:
+            raise ValueError("Candidate profile must be a non-empty YAML object")
+    elif kind == "searches":
+        parse_searches(value)
+    elif not isinstance(value, (dict, list)) or not value:
+        raise ValueError("Company watchlist must be a non-empty YAML object or list")
+    return value
+
+
+def _config_summary(value) -> list[str]:
+    """Structure only: never print private values."""
+    if isinstance(value, list):
+        return [f"items: {len(value)}"]
+    lines = []
+    for key, item in value.items():
+        if isinstance(item, (list, dict)):
+            lines.append(f"{key}: {len(item)} {'items' if isinstance(item, list) else 'keys'}")
+        else:
+            lines.append(f"{key}: {'set' if item not in (None, '') else 'empty'}")
+    return lines
+
+
+def _config_push(args, settings: Settings) -> None:
+    value = _config_document(args.kind, Path(args.file))
+    database = _database(args, settings)
+    with JobRepository(database) as repository:
+        repository.set_config(args.kind, json.dumps(value, ensure_ascii=False, sort_keys=True))
+    backend = "postgres" if isinstance(database, str) else str(database)
+    print(f"Stored {args.kind} configuration in {backend}")
+    for line in _config_summary(value):
+        print(f"  {line}")
+
+
+def _config_show(args, settings: Settings) -> None:
+    with JobRepository(_database(args, settings)) as repository:
+        value = repository.config_value(args.kind)
+        updated_at = repository.config_updated_at(args.kind)
+    if value is None:
+        print(f"No {args.kind} configuration stored; run config-push")
+        raise SystemExit(1)
+    print(f"{args.kind}: updated_at={updated_at}")
+    for line in _config_summary(value):
+        print(f"  {line}")
+
 
 def _scrape(args: argparse.Namespace) -> None:
     from job_radar.http import HttpClient
@@ -110,14 +192,13 @@ def _daily(args, settings):
     print("Preparing daily collection...", flush=True)
     from job_radar.collection import collect_search
     from job_radar.daily import daily_cycle
-    from job_radar.searches import load_searches
     from job_radar.http import HttpClient
     from job_radar.sources.browser import PlaywrightClient
     from job_radar.telegram import TelegramApiClient
     from job_radar.errors import error_label
     initial_errors = []
     try:
-        searches = load_searches(Path(args.searches))
+        searches = _searches(Path(args.searches), _database(args, settings))
     except Exception as error:
         searches = []
         initial_errors.append(f"Search configuration: {error_label(error)}")
@@ -133,10 +214,9 @@ def _daily(args, settings):
     provider = None
     profile = None
     if args.score_limit:
-        from job_radar.candidate import load_candidate_profile
         from job_radar.ai import OpenAIProvider
         try:
-            profile = load_candidate_profile(settings.candidate_profile_path)
+            profile = _profile(settings, _database(args, settings))
             if not any(profile.get(key) for key in ("experience", "projects", "education")):
                 raise ValueError("Fill the private candidate profile before scoring")
             if settings.openai_api_key:
@@ -152,7 +232,7 @@ def _daily(args, settings):
     if args.telegram and (not settings.telegram_bot_token or not settings.telegram_chat_id):
         initial_errors.append("Telegram configuration missing; run telegram-connect")
     result = daily_cycle(
-        Path(args.database), searches, collector,
+        _database(args, settings), searches, collector,
         fetch_emails=None if args.no_email else email_fetcher,
         provider=provider, profile=profile, score_limit=args.score_limit,
         telegram=TelegramApiClient(settings.telegram_bot_token)
@@ -170,13 +250,12 @@ def _daily(args, settings):
         raise SystemExit(1)
 
 
-def _ai_provider(settings, errors):
+def _ai_provider(settings, errors, database=None):
     from job_radar.ai import OpenAIProvider
-    from job_radar.candidate import load_candidate_profile
     from job_radar.errors import error_label
 
     try:
-        profile = load_candidate_profile(settings.candidate_profile_path)
+        profile = _profile(settings, database)
         if not any(profile.get(key) for key in ("experience", "projects", "education")):
             raise ValueError("Fill the private candidate profile before using AI agents")
         if not settings.openai_api_key:
@@ -200,7 +279,8 @@ def _crew(args, settings):
 
     print("Starting agent crew...", flush=True)
     errors = []
-    provider, profile = (None, None) if args.no_ai else _ai_provider(settings, errors)
+    database = _database(args, settings)
+    provider, profile = (None, None) if args.no_ai else _ai_provider(settings, errors, database)
     telegram = None
     if args.telegram:
         if settings.telegram_bot_token and settings.telegram_chat_id:
@@ -218,7 +298,7 @@ def _crew(args, settings):
         return fetch_messages(service, gmail_query(args.inbox_days), limit=args.inbox_limit)
 
     report = run_crew(
-        Path(args.database), provider=provider, profile=profile, telegram=telegram,
+        database, provider=provider, profile=profile, telegram=telegram,
         chat_id=settings.telegram_chat_id, fetch_replies=None if args.no_inbox else replies,
         searches_path=Path(args.searches), output=Path(args.output),
         writer_limit=args.writer_limit, writer_min_score=args.writer_min_score,
@@ -236,10 +316,10 @@ def _crew(args, settings):
         raise SystemExit(1)
 
 
-def _application_set(args):
-    from job_radar.runner import RunLock
-    path = Path(args.database)
-    with RunLock(path.with_suffix(path.suffix + ".run.lock")), JobRepository(path) as repository:
+def _application_set(args, settings):
+    from job_radar.runner import RunLock, run_lock_path
+    path = _database(args, settings)
+    with RunLock(run_lock_path(path)), JobRepository(path) as repository:
         result = repository.set_application(args.key, args.state, args.request_id, note=args.note)
     print(f"Application status: {result}")
 
@@ -270,7 +350,7 @@ def _backfill(args: argparse.Namespace, settings: Settings) -> None:
             print(f"[{job.source}] {job.title} | {job.company} | {url}")
         return
 
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         inserted, updated = repository.upsert(jobs)
     finally:
@@ -279,7 +359,7 @@ def _backfill(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _export(args: argparse.Namespace, settings: Settings) -> None:
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         rows = repository.all(
             args.only,
@@ -337,7 +417,7 @@ def _enrich(args: argparse.Namespace, settings: Settings) -> None:
     from job_radar.enrichment import enrich_jobs
     from job_radar.http import HttpClient
 
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         totals = enrich_jobs(
             repository,
@@ -364,7 +444,7 @@ def _enrich(args: argparse.Namespace, settings: Settings) -> None:
 def _enrichment_report(args: argparse.Namespace, settings: Settings) -> None:
     from job_radar.enrichment import enrichment_report
 
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         rows = enrichment_report(repository, args.only)
     finally:
@@ -383,7 +463,7 @@ def _enrichment_report(args: argparse.Namespace, settings: Settings) -> None:
 
 def _score(args: argparse.Namespace, settings: Settings) -> None:
     from job_radar.ai import OpenAIProvider
-    from job_radar.candidate import candidate_profile_hash, load_candidate_profile
+    from job_radar.candidate import candidate_profile_hash
     from job_radar.matching import (
         SCORE_PROMPT_VERSION,
         score_cache_key,
@@ -391,8 +471,8 @@ def _score(args: argparse.Namespace, settings: Settings) -> None:
         scoring_candidates,
     )
 
-    profile = load_candidate_profile(settings.candidate_profile_path)
-    repository = JobRepository(settings.database_path)
+    profile = _profile(settings)
+    repository = JobRepository(settings.database)
     try:
         if args.dry_run:
             profile_hash = candidate_profile_hash(profile)
@@ -475,7 +555,6 @@ def _score(args: argparse.Namespace, settings: Settings) -> None:
 
 def _draft(args: argparse.Namespace, settings: Settings) -> None:
     from job_radar.ai import OpenAIProvider
-    from job_radar.candidate import load_candidate_profile
     from job_radar.matching import draft_jobs
 
     if not settings.openai_api_key:
@@ -492,7 +571,7 @@ def _draft(args: argparse.Namespace, settings: Settings) -> None:
             "strong_apply,apply,review,skip"
         )
 
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         summary = draft_jobs(
             repository,
@@ -500,7 +579,7 @@ def _draft(args: argparse.Namespace, settings: Settings) -> None:
                 api_key=settings.openai_api_key,
                 model=settings.openai_model,
             ),
-            load_candidate_profile(settings.candidate_profile_path),
+            _profile(settings),
             recommendations=recommendations,
             retry_failed=args.retry_failed,
             limit=args.limit,
@@ -518,13 +597,13 @@ def _draft(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _application_report(args: argparse.Namespace, settings: Settings) -> None:
-    from job_radar.candidate import candidate_profile_hash, load_candidate_profile
+    from job_radar.candidate import candidate_profile_hash
     from job_radar.matching import application_queue
 
     profile_hash = candidate_profile_hash(
-        load_candidate_profile(settings.candidate_profile_path)
+        _profile(settings)
     )
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         rows = application_queue(
             repository,
@@ -561,13 +640,13 @@ def _application_report(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _funnel_report(settings: Settings) -> None:
-    from job_radar.candidate import candidate_profile_hash, load_candidate_profile
+    from job_radar.candidate import candidate_profile_hash
     from job_radar.matching import funnel_counts
 
     profile_hash = candidate_profile_hash(
-        load_candidate_profile(settings.candidate_profile_path)
+        _profile(settings)
     )
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         counts = funnel_counts(
             repository,
@@ -596,13 +675,13 @@ def _funnel_report(settings: Settings) -> None:
 
 
 def _telegram_preview(args: argparse.Namespace, settings: Settings) -> None:
-    from job_radar.candidate import candidate_profile_hash, load_candidate_profile
+    from job_radar.candidate import candidate_profile_hash
     from job_radar.telegram import preview_cards
 
     profile_hash = candidate_profile_hash(
-        load_candidate_profile(settings.candidate_profile_path)
+        _profile(settings)
     )
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         cards = preview_cards(
             repository,
@@ -621,7 +700,7 @@ def _telegram_preview(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _telegram_send(args: argparse.Namespace, settings: Settings) -> None:
-    from job_radar.candidate import candidate_profile_hash, load_candidate_profile
+    from job_radar.candidate import candidate_profile_hash
     from job_radar.telegram import TelegramApiClient, send_cards
 
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
@@ -630,9 +709,9 @@ def _telegram_send(args: argparse.Namespace, settings: Settings) -> None:
         )
     limit = None if args.all else args.limit
     profile_hash = candidate_profile_hash(
-        load_candidate_profile(settings.candidate_profile_path)
+        _profile(settings)
     )
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         summary = send_cards(
             repository,
@@ -652,16 +731,16 @@ def _telegram_send(args: argparse.Namespace, settings: Settings) -> None:
 
 
 def _telegram_poll(settings: Settings) -> None:
-    from job_radar.candidate import candidate_profile_hash, load_candidate_profile
+    from job_radar.candidate import candidate_profile_hash
     from job_radar.telegram import TelegramApiClient, poll_callbacks
 
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
         raise RuntimeError(
             "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required"
         )
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     profile_hash = candidate_profile_hash(
-        load_candidate_profile(settings.candidate_profile_path)
+        _profile(settings)
     )
     try:
         poll_callbacks(
@@ -678,7 +757,7 @@ def _telegram_poll(settings: Settings) -> None:
 
 
 def _screen(settings: Settings) -> None:
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         counts = repository.screen_all()
     finally:
@@ -692,7 +771,7 @@ def _screen(settings: Settings) -> None:
 
 
 def _stats(settings: Settings) -> None:
-    repository = JobRepository(settings.database_path)
+    repository = JobRepository(settings.database)
     try:
         rows = repository.stats()
     finally:
@@ -705,7 +784,6 @@ def _stats(settings: Settings) -> None:
 
 def _run(args: argparse.Namespace, settings: Settings) -> None:
     from job_radar.ai import OpenAIProvider
-    from job_radar.candidate import load_candidate_profile
     from job_radar.gmail import fetch_messages, gmail_service
     from job_radar.http import HttpClient
     from job_radar.runner import (
@@ -744,7 +822,7 @@ def _run(args: argparse.Namespace, settings: Settings) -> None:
             rate_limit_seconds=settings.enrichment_rate_limit_seconds,
             retries=settings.enrichment_retries,
         ),
-        profile=load_candidate_profile(settings.candidate_profile_path),
+        profile=_profile(settings),
         ai_provider=provider,
         telegram_transport=telegram,
         telegram_chat_id=settings.telegram_chat_id,
@@ -753,7 +831,7 @@ def _run(args: argparse.Namespace, settings: Settings) -> None:
     )
     try:
         report = run_pipeline(
-            settings.database_path,
+            settings.database,
             RunOptions(args.days, args.dry_run, args.no_telegram),
             dependencies,
         )
@@ -771,6 +849,11 @@ def _run(args: argparse.Namespace, settings: Settings) -> None:
         f"telegram={counts['telegram_sent']}; failed={counts['failed']}; "
         f"estimated_cost_usd={report.estimated_cost_usd:.6f}"
     )
+
+
+DATABASE_HELP = (
+    f"SQLite path or postgres:// URL; default: DATABASE_URL, else {DEFAULT_RUN_DATABASE}"
+)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -801,7 +884,7 @@ def parser() -> argparse.ArgumentParser:
         connection.add_argument("--test-message", action="store_true")
     daily = commands.add_parser("daily", help="Collect saved searches and optional email into a test DB")
     daily.add_argument("--searches", default="data/searches.yaml")
-    daily.add_argument("--database", default="data/mvp-v1-test.db")
+    daily.add_argument("--database", help=DATABASE_HELP)
     daily.add_argument("--output", default="outputs/daily")
     daily.add_argument("--transport", choices=("playwright", "http"), default="playwright")
     daily.add_argument("--pages", type=int, choices=range(1,11), default=2, metavar="1..10")
@@ -815,7 +898,7 @@ def parser() -> argparse.ArgumentParser:
     daily.add_argument("--telegram", action="store_true", help="Send a daily digest to the configured chat")
     daily.add_argument("--import-xlsx", help="Import explicit status edits before collection")
     crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach")
-    crew.add_argument("--database", default="data/mvp-v1-test.db")
+    crew.add_argument("--database", help=DATABASE_HELP)
     crew.add_argument("--searches", default="data/searches.yaml")
     crew.add_argument("--output", default="outputs/daily")
     crew.add_argument("--writer-limit", type=int, choices=range(11), default=3, metavar="0..10")
@@ -835,7 +918,17 @@ def parser() -> argparse.ArgumentParser:
     application.add_argument("state")
     application.add_argument("--request-id", required=True)
     application.add_argument("--note", default="")
-    application.add_argument("--database", default="data/mvp-v1-test.db")
+    application.add_argument("--database", help=DATABASE_HELP)
+
+    for name, help_text in (
+        ("config-push", "Store a private YAML config (profile/searches/companies) in the database"),
+        ("config-show", "Show stored config structure (keys and counts only)"),
+    ):
+        config = commands.add_parser(name, help=help_text)
+        config.add_argument("--kind", choices=CONFIG_KINDS, required=True)
+        if name == "config-push":
+            config.add_argument("--file", required=True)
+        config.add_argument("--database", help=DATABASE_HELP)
 
     backfill = commands.add_parser("backfill")
     backfill.add_argument("--days", type=int, default=10)
@@ -912,7 +1005,11 @@ def main() -> None:
     elif args.command == "crew":
         _crew(args, settings)
     elif args.command == "application-set":
-        _application_set(args)
+        _application_set(args, settings)
+    elif args.command == "config-push":
+        _config_push(args, settings)
+    elif args.command == "config-show":
+        _config_show(args, settings)
     elif args.command == "scrape":
         _scrape(args)
     elif args.command == "backfill":

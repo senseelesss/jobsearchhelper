@@ -25,19 +25,9 @@ class CoachResult:
 
 
 def weekly_stats(repository, since: str) -> dict:
-    connection = repository.connection
-    new_jobs = connection.execute(
-        "SELECT COUNT(*) FROM jobs WHERE created_at >= ?", (since,)
-    ).fetchone()[0]
-    events = Counter(
-        row[0]
-        for row in connection.execute(
-            "SELECT state FROM application_events WHERE created_at >= ?", (since,)
-        )
-    )
-    states = Counter(
-        row[0] for row in connection.execute("SELECT state FROM applications")
-    )
+    new_jobs = repository.jobs_created_since(since)
+    events = Counter(repository.application_event_states_since(since))
+    states = Counter(repository.application_states())
     scores = [
         row for row in repository.latest_job_scores() if row["score_status"] == "success"
     ]

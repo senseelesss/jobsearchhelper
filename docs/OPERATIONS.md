@@ -42,6 +42,34 @@ is an import/startup problem, not evidence of a failed Telegram request. Connect
 checks no longer import AI code; daily collection prints stage progress before
 network work. AI SDK/schema imports occur when scoring or drafting is requested.
 
+## Database backend and stored configuration
+
+SQLite remains the default. To use Postgres (Neon for the Vercel deployment),
+install `pip install -e ".[postgres]"` and set `DATABASE_URL` in `.env` or the
+environment (`postgres://` or `postgresql://`; keep `sslmode=require` for Neon).
+`--database` on `daily`, `crew`, `application-set` and `config-*` accepts a path or
+URL and overrides `DATABASE_URL`. The schema and additive migrations are applied on
+connect; concurrent first connections are serialized with an advisory lock.
+
+```bash
+./bin/job-radar config-push --kind profile --file data/candidate_profile.yaml
+./bin/job-radar config-push --kind searches --file data/searches.yaml
+./bin/job-radar config-push --kind companies --file data/companies.yaml
+./bin/job-radar config-show --kind searches
+```
+
+`config-push` validates the YAML (searches use the same rules as `daily`) and stores
+it as JSON in the `app_config` table; `config-show` prints only keys, counts and the
+update time. Profile and searches are read from the database only when the local
+file is missing, so local runs are unchanged. The coach's `--coach-auto-add` still
+edits the local searches file.
+
+Backups after `daily`: SQLite keeps verified `.db` copies; Postgres writes a JSON
+export of every table to `outputs/daily/backups/job-radar-*.json` (last 7 kept).
+Rely on the provider's point-in-time recovery for Postgres restores. The run lock
+for a Postgres URL is a host-local file in the temp directory, so it only prevents
+overlapping runs on the same machine.
+
 ## Paste filtered search URLs
 
 ```bash

@@ -75,10 +75,7 @@ def writer_agent(
     pending = [
         row
         for row in _targets(rows, min_score)
-        if not repository.connection.execute(
-            "SELECT 1 FROM notification_outbox WHERE notification_key=? AND status IN ('sent','unknown')",
-            (f"writer:{row['semantic_key']}:{chat}",),
-        ).fetchone()
+        if not repository.notification_delivered(f"writer:{row['semantic_key']}:{chat}")
     ]
     pending.sort(key=lambda row: -(row.get("match_score") or 0))
     pending = pending[:limit]

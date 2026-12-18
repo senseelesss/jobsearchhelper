@@ -208,6 +208,7 @@ def test_screening_persists_structured_reasons_and_rules_version(tmp_path) -> No
     }
 
 
+@pytest.mark.sqlite_only
 def test_existing_database_is_migrated_and_screened(tmp_path) -> None:
     database_path = tmp_path / "legacy.db"
     connection = sqlite3.connect(database_path)

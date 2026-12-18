@@ -17,3 +17,32 @@ jobs:
       - run: cp candidate_profile.example.yaml data/candidate_profile.yaml
       - run: pytest
       - run: ruff check .
+
+  test-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: jobradar
+          POSTGRES_PASSWORD: jobradar
+          POSTGRES_DB: jobradar_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U jobradar -d jobradar_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Throwaway CI-only service credentials; never a real database.
+      JOB_RADAR_TEST_DATABASE_URL: postgresql://jobradar:jobradar@localhost:5432/jobradar_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev,postgres]"
+      - run: cp candidate_profile.example.yaml data/candidate_profile.yaml
+      - run: pytest

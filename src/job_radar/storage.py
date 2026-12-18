@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from job_radar.db import PostgresConnection, database_target, postgres_ddl, split_statements
 from job_radar.models import Job, semantic_key
 from job_radar.screening import load_rules, screen_job
 
@@ -192,6 +193,18 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     message_id INTEGER,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_seen (
+    agent TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (agent, item_id)
+);
+CREATE TABLE IF NOT EXISTS app_config (
+    config_key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS daily_alert_items (
     chat_hash TEXT NOT NULL,
     dedupe_key TEXT NOT NULL,
@@ -272,6 +285,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def resolve_database(target: str | Path) -> str | Path:
+    """Map a configured target to a Postgres URL or a SQLite path (test hook)."""
+    return database_target(target)
+
+
+# Serializes concurrent schema creation/migration on a shared Postgres database.
+SCHEMA_LOCK_ID = 7_202_612_181
+
+
 def _timestamp(value: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -288,7 +310,20 @@ def _timestamp(value: str) -> datetime:
 
 
 class JobRepository:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: str | Path) -> None:
+        target = resolve_database(path)
+        self.target = target
+        if isinstance(target, str):
+            self.dialect = "postgres"
+            self.connection = PostgresConnection(target)
+            self.connection.execute("BEGIN")
+            self.connection.execute("SELECT pg_advisory_xact_lock(?)", (SCHEMA_LOCK_ID,))
+            for statement in split_statements(postgres_ddl(SCHEMA)):
+                self.connection.execute(statement)
+            self._migrate()
+            return
+        self.dialect = "sqlite"
+        path = target
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path, timeout=5)
         self.connection.row_factory = sqlite3.Row
@@ -298,6 +333,32 @@ class JobRepository:
         self.connection.executescript(SCHEMA)
         self._migrate()
 
+    @property
+    def is_postgres(self) -> bool:
+        return self.dialect == "postgres"
+
+    def _greatest(self, left: str, right: str) -> str:
+        return f"{'GREATEST' if self.is_postgres else 'MAX'}({left}, {right})"
+
+    def _columns(self, table: str) -> set[str]:
+        if self.is_postgres:
+            rows = self.connection.execute(
+                """SELECT column_name AS name FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = ?""",
+                (table,),
+            )
+        else:
+            rows = self.connection.execute(f"PRAGMA table_info({table})")
+        return {row["name"] for row in rows}
+
+    def _add_missing_columns(self, table: str, columns: dict[str, str]) -> None:
+        existing = self._columns(table)
+        for name, definition in columns.items():
+            if name not in existing:
+                if self.is_postgres:
+                    definition = postgres_ddl(definition)
+                self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
     def __enter__(self) -> "JobRepository":
         return self
 
@@ -305,26 +366,9 @@ class JobRepository:
         self.close()
 
     def _migrate(self) -> None:
-        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(jobs)")}
-        for name, definition in MIGRATION_COLUMNS.items():
-            if name not in columns:
-                self.connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
-        cache_columns = {
-            row["name"] for row in self.connection.execute("PRAGMA table_info(enrichment_cache)")
-        }
-        for name, definition in CACHE_MIGRATION_COLUMNS.items():
-            if name not in cache_columns:
-                self.connection.execute(
-                    f"ALTER TABLE enrichment_cache ADD COLUMN {name} {definition}"
-                )
-        telegram_columns = {
-            row["name"] for row in self.connection.execute("PRAGMA table_info(telegram_deliveries)")
-        }
-        for name, definition in TELEGRAM_MIGRATION_COLUMNS.items():
-            if name not in telegram_columns:
-                self.connection.execute(
-                    f"ALTER TABLE telegram_deliveries ADD COLUMN {name} {definition}"
-                )
+        self._add_missing_columns("jobs", MIGRATION_COLUMNS)
+        self._add_missing_columns("enrichment_cache", CACHE_MIGRATION_COLUMNS)
+        self._add_missing_columns("telegram_deliveries", TELEGRAM_MIGRATION_COLUMNS)
         self.connection.execute(
             """
             UPDATE telegram_deliveries
@@ -341,20 +385,23 @@ class JobRepository:
                 END
             """
         )
-        self.connection.execute(
-            """
-            UPDATE jobs
-            SET http_status = CAST(substr(fetch_error, 6) AS INTEGER)
-            WHERE http_status IS NULL AND fetch_error GLOB 'HTTP [0-9]*'
-            """
-        )
-        self.connection.execute(
-            """
-            UPDATE enrichment_cache
-            SET http_status = CAST(substr(fetch_error, 6) AS INTEGER)
-            WHERE http_status IS NULL AND fetch_error GLOB 'HTTP [0-9]*'
-            """
-        )
+        for table in ("jobs", "enrichment_cache"):
+            if self.is_postgres:
+                self.connection.execute(
+                    f"""
+                    UPDATE {table}
+                    SET http_status = CAST(substring(fetch_error from '^HTTP ([0-9]+)') AS INTEGER)
+                    WHERE http_status IS NULL AND fetch_error ~ '^HTTP [0-9]'
+                    """
+                )
+            else:
+                self.connection.execute(
+                    f"""
+                    UPDATE {table}
+                    SET http_status = CAST(substr(fetch_error, 6) AS INTEGER)
+                    WHERE http_status IS NULL AND fetch_error GLOB 'HTTP [0-9]*'
+                    """
+                )
         self.connection.execute(
             """
             UPDATE jobs
@@ -519,11 +566,12 @@ class JobRepository:
                 draft_status = "ready" if draft_result["cover_letter"] else "failed"
             self.connection.execute(
                 """
-                INSERT OR IGNORE INTO application_drafts (
+                INSERT INTO application_drafts (
                     draft_cache_key, score_cache_key, semantic_key,
                     canonical_dedupe_key, prompt_version, model, result_json,
                     draft_status, draft_error, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(draft_cache_key) DO NOTHING
                 """,
                 (
                     f"legacy-{row['cache_key']}",
@@ -568,6 +616,7 @@ class JobRepository:
         items = self._merge_inputs(jobs)
         result = self.classify(items)
         mutable = set(result.inserted_keys) | set(result.changed_keys)
+        observed_at = self._greatest("observed_at", ":observed_at")
         for job in items:
             values = job.to_dict()
             if job.dedupe_key not in mutable:
@@ -583,7 +632,7 @@ class JobRepository:
                     values,
                 )
                 self.connection.execute(
-                    """UPDATE jobs SET observed_at = MAX(observed_at, :observed_at),
+                    f"""UPDATE jobs SET observed_at = {observed_at},
                     connector = :connector, search_url = :search_url,
                     published_at = :published_at WHERE dedupe_key = :dedupe_key""",
                     values,
@@ -675,10 +724,11 @@ class JobRepository:
         payload = json.dumps({key: values[key] for key in SOURCE_FIELDS}, sort_keys=True)
         digest = hashlib.sha256(payload.encode()).hexdigest()
         now = job.observed_at or _now()
+        last_seen = self._greatest("job_observations.last_seen_at", "excluded.last_seen_at")
         self.connection.execute(
-            """INSERT INTO job_observations VALUES (?, ?, ?, ?, ?, ?, ?)
+            f"""INSERT INTO job_observations VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(dedupe_key, connector, search_url, content_hash)
-            DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at)""",
+            DO UPDATE SET last_seen_at = {last_seen}""",
             (job.dedupe_key, job.connector or "gmail", job.search_url, digest, payload, now, now),
         )
         self.connection.commit()
@@ -689,6 +739,10 @@ class JobRepository:
         with self.connection:
             if not self.connection.in_transaction:
                 self.connection.execute("BEGIN IMMEDIATE")
+            if self.is_postgres:
+                self.connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (key,)
+                )
             return self._set_application_locked(
                 key, state, request_id, actor, note, expected_revision
             )
@@ -935,8 +989,13 @@ class JobRepository:
         self.connection.commit()
 
     def application_packages(self) -> list[dict[str, Any]]:
+        match_score = (
+            "(ranked.result_json::jsonb ->> 'match_score')::double precision DESC NULLS LAST"
+            if self.is_postgres
+            else "json_extract(ranked.result_json, '$.match_score') DESC"
+        )
         rows = self.connection.execute(
-            """
+            f"""
             WITH ranked AS (
                 SELECT application_packages.*,
                        ROW_NUMBER() OVER (
@@ -951,7 +1010,7 @@ class JobRepository:
             FROM ranked
             JOIN jobs ON jobs.dedupe_key = ranked.canonical_dedupe_key
             WHERE ranked.package_rank = 1
-            ORDER BY json_extract(ranked.result_json, '$.match_score') DESC,
+            ORDER BY {match_score},
                      ranked.created_at DESC
             """
         ).fetchall()
@@ -1231,11 +1290,13 @@ class JobRepository:
             INSERT INTO run_history (
                 started_at, status, days, dry_run, no_telegram
             ) VALUES (?, 'running', ?, ?, ?)
-            """,
+            """
+            + (" RETURNING id" if self.is_postgres else ""),
             (_now(), days, int(dry_run), int(no_telegram)),
         )
+        run_id = cursor.fetchone()[0] if self.is_postgres else cursor.lastrowid
         self.connection.commit()
-        return int(cursor.lastrowid)
+        return int(run_id)
 
     def finish_run(
         self,
@@ -1324,6 +1385,217 @@ class JobRepository:
             dict(row)
             for row in self.connection.execute("SELECT * FROM run_history ORDER BY id DESC")
         ]
+
+    def interrupt_stale_runs(self) -> None:
+        """Mark runs left 'running' by a stopped process; call only under the run lock."""
+        self.connection.execute(
+            "UPDATE run_history SET status='interrupted', ended_at=?, "
+            "error='Previous process stopped before completion' WHERE status='running'",
+            (_now(),),
+        )
+        self.connection.commit()
+
+    # Notification outbox: reserve the immutable payload before any remote call.
+
+    def reserve_notification(
+        self,
+        key: str,
+        payload: str,
+        alert_items: Iterable[tuple[str, str, str]] = (),
+    ) -> bool:
+        """Insert a pending notification once; record its daily items atomically.
+
+        ``alert_items`` are ``(chat_hash, dedupe_key, semantic_key)`` tuples, stored
+        only when this call created the notification. Returns whether it did.
+        """
+        with self.connection:
+            inserted = self.connection.execute(
+                """
+                INSERT INTO notification_outbox (notification_key, payload, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(notification_key) DO NOTHING
+                """,
+                (key, payload, _now()),
+            ).rowcount
+            if inserted:
+                for chat_hash, dedupe_key, item_semantic_key in alert_items:
+                    self.connection.execute(
+                        """
+                        INSERT INTO daily_alert_items VALUES (?, ?, ?, ?)
+                        ON CONFLICT(chat_hash, dedupe_key) DO UPDATE SET
+                            semantic_key = excluded.semantic_key,
+                            notification_key = excluded.notification_key
+                        """,
+                        (chat_hash, dedupe_key, item_semantic_key, key),
+                    )
+        return bool(inserted)
+
+    def notification(self, key: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM notification_outbox WHERE notification_key=?", (key,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def notification_delivered(self, key: str) -> bool:
+        """True when the notification was sent or its send outcome is unknown."""
+        return bool(
+            self.connection.execute(
+                "SELECT 1 FROM notification_outbox WHERE notification_key=? "
+                "AND status IN ('sent','unknown')",
+                (key,),
+            ).fetchone()
+        )
+
+    def mark_notification_unknown(self, key: str) -> None:
+        self.connection.execute(
+            "UPDATE notification_outbox SET status='unknown', updated_at=? "
+            "WHERE notification_key=?",
+            (_now(), key),
+        )
+        self.connection.commit()
+
+    def mark_notification_sent(self, key: str, message_id: int) -> None:
+        self.connection.execute(
+            "UPDATE notification_outbox SET status='sent', message_id=?, updated_at=? "
+            "WHERE notification_key=?",
+            (message_id, _now(), key),
+        )
+        self.connection.commit()
+
+    def mark_notification_pending(self, key: str) -> None:
+        """Return a rejected send to pending so a later run may retry it."""
+        self.connection.execute(
+            "UPDATE notification_outbox SET status='pending' WHERE notification_key=?", (key,)
+        )
+        self.connection.commit()
+
+    def unknown_daily_notifications(self, chat_hash: str) -> int:
+        return int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM notification_outbox WHERE notification_key LIKE ? "
+                "AND status='unknown'",
+                (f"daily:%:{chat_hash}",),
+            ).fetchone()[0]
+        )
+
+    def daily_item_alerted(self, chat_hash: str, dedupe_key: str, item_semantic_key: str) -> bool:
+        return bool(
+            self.connection.execute(
+                """SELECT 1 FROM daily_alert_items a JOIN notification_outbox n
+                ON n.notification_key=a.notification_key
+                WHERE a.chat_hash=? AND (a.dedupe_key=? OR a.semantic_key=?)
+                AND n.status IN ('sent', 'unknown') LIMIT 1""",
+                (chat_hash, dedupe_key, item_semantic_key),
+            ).fetchone()
+        )
+
+    def delivered_daily_payloads(self, chat_hash: str) -> list[str]:
+        """Payloads of sent/unknown daily digests (pre-item-ledger compatibility)."""
+        return [
+            str(row[0])
+            for row in self.connection.execute(
+                "SELECT payload FROM notification_outbox WHERE notification_key LIKE ? "
+                "AND status IN ('sent', 'unknown')",
+                (f"daily:%:{chat_hash}",),
+            )
+        ]
+
+    # Agent bookkeeping.
+
+    def agent_seen(self, agent: str, item_id: str) -> bool:
+        return bool(
+            self.connection.execute(
+                "SELECT 1 FROM agent_seen WHERE agent=? AND item_id=?", (agent, item_id)
+            ).fetchone()
+        )
+
+    def mark_agent_seen(self, agent: str, item_id: str, result: str = "") -> None:
+        self.connection.execute(
+            "INSERT INTO agent_seen VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(agent, item_id) DO NOTHING",
+            (agent, item_id, result, _now()),
+        )
+        self.connection.commit()
+
+    def agent_last_seen_at(self, agent: str) -> str | None:
+        row = self.connection.execute(
+            "SELECT MAX(created_at) FROM agent_seen WHERE agent=?", (agent,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def jobs_created_since(self, since: str) -> int:
+        return int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE created_at >= ?", (since,)
+            ).fetchone()[0]
+        )
+
+    def application_event_states_since(self, since: str) -> list[str]:
+        return [
+            str(row[0])
+            for row in self.connection.execute(
+                "SELECT state FROM application_events WHERE created_at >= ?", (since,)
+            )
+        ]
+
+    def application_states(self) -> list[str]:
+        return [str(row[0]) for row in self.connection.execute("SELECT state FROM applications")]
+
+    # Private configuration (candidate profile, saved searches, company watchlist).
+
+    def get_config(self, key: str) -> str | None:
+        """Return the stored JSON text for ``key``, or None."""
+        row = self.connection.execute(
+            "SELECT value_json FROM app_config WHERE config_key = ?", (key,)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def config_value(self, key: str, default: Any = None) -> Any:
+        stored = self.get_config(key)
+        return default if stored is None else json.loads(stored)
+
+    def set_config(self, key: str, value_json: str) -> None:
+        json.loads(value_json)  # Reject invalid JSON before it is stored.
+        self.connection.execute(
+            """
+            INSERT INTO app_config (config_key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(config_key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (key, value_json, _now()),
+        )
+        self.connection.commit()
+
+    def config_updated_at(self, key: str) -> str | None:
+        row = self.connection.execute(
+            "SELECT updated_at FROM app_config WHERE config_key = ?", (key,)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    # Backups.
+
+    def table_names(self) -> list[str]:
+        if self.is_postgres:
+            query = """SELECT table_name FROM information_schema.tables
+                WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
+                ORDER BY table_name"""
+        else:
+            query = """SELECT name FROM sqlite_master
+                WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"""
+        return [str(row[0]) for row in self.connection.execute(query)]
+
+    def export_tables(self) -> dict[str, list[dict[str, Any]]]:
+        """Every row of every table, for portable JSON backups."""
+        return {
+            table: [
+                dict(row)
+                for row in self.connection.execute(
+                    'SELECT * FROM "' + table.replace('"', '""') + '"'
+                )
+            ]
+            for table in self.table_names()
+        }
 
     def stats(self) -> list[dict[str, str | int]]:
         rows = self.connection.execute(

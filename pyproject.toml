@@ -28,6 +28,9 @@ dev = [
   "pytest>=8.3,<9",
   "ruff>=0.11,<1",
 ]
+postgres = [
+  "psycopg[binary]>=3.2,<4",
+]
 
 [project.scripts]
 job-radar = "job_radar.cli:main"
@@ -41,6 +44,9 @@ job_radar = ["screening_rules.v*.json"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = [
+  "sqlite_only: inspects SQLite internals; stays on SQLite when JOB_RADAR_TEST_DATABASE_URL is set",
+]
 
 [tool.ruff]
 line-length = 100
