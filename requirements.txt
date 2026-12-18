@@ -1,0 +1,14 @@
+# Vercel install manifest for api/index.py (Python 3.12, see .python-version).
+# Must list exactly the [project] dependencies of pyproject.toml; a test enforces it.
+# The job_radar package itself is imported from src/ (api/index.py adds it to sys.path).
+beautifulsoup4>=4.12,<5
+fastapi>=0.115,<1
+google-api-python-client>=2.170,<3
+google-auth-httplib2>=0.2,<1
+google-auth-oauthlib>=1.2,<2
+openai>=1.100,<3
+openpyxl>=3.1,<4
+psycopg[binary]>=3.2,<4
+pydantic>=2.11,<3
+python-dotenv>=1.0,<2
+PyYAML>=6.0,<7

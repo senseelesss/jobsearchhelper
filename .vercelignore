@@ -1,0 +1,14 @@
+# Never upload private or local state with `vercel deploy` from a working copy.
+.env
+.env.*
+data/
+secrets/
+outputs/
+.venv/
+**/__pycache__/
+*.db
+*.db-*
+*.egg-info/
+tests/
+deploy/
+.claude/

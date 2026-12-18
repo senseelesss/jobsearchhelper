@@ -8,13 +8,17 @@ version = "0.1.0"
 description = "Email-first job alert collector for LinkedIn and Indeed"
 readme = "README.md"
 requires-python = ">=3.11"
+# Keep requirements.txt (the Vercel install manifest) identical to this list;
+# tests/test_web.py checks it. fastapi and psycopg serve the Vercel deployment.
 dependencies = [
   "beautifulsoup4>=4.12,<5",
+  "fastapi>=0.115,<1",
   "google-api-python-client>=2.170,<3",
   "google-auth-httplib2>=0.2,<1",
   "google-auth-oauthlib>=1.2,<2",
   "openai>=1.100,<3",
   "openpyxl>=3.1,<4",
+  "psycopg[binary]>=3.2,<4",
   "pydantic>=2.11,<3",
   "python-dotenv>=1.0,<2",
   "PyYAML>=6.0,<7",
@@ -25,9 +29,11 @@ scraping = [
   "playwright==1.64.1",
 ]
 dev = [
+  "httpx>=0.27,<1",
   "pytest>=8.3,<9",
   "ruff>=0.11,<1",
 ]
+# Kept for existing install commands; psycopg is now a core dependency.
 postgres = [
   "psycopg[binary]>=3.2,<4",
 ]
@@ -46,6 +52,10 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 markers = [
   "sqlite_only: inspects SQLite internals; stays on SQLite when JOB_RADAR_TEST_DATABASE_URL is set",
+]
+filterwarnings = [
+  # Starlette's TestClient prefers httpx2; httpx still works for the FastAPI tests.
+  "ignore:Using .httpx. with .starlette.testclient.",
 ]
 
 [tool.ruff]

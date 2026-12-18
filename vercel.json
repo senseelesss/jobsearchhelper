@@ -1,0 +1,96 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300,
+      "includeFiles": "src/job_radar/**",
+      "excludeFiles": "{tests/**,docs/**,deploy/**,data/**,secrets/**,outputs/**,**/__pycache__/**}"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    }
+  ],
+  "schedules": {
+    "maintenance": {
+      "schedule": "10 5 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/maintenance",
+      "requestMethod": "POST"
+    },
+    "collect-am-1": {
+      "schedule": "30 5 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/collect",
+      "requestMethod": "POST"
+    },
+    "collect-am-2": {
+      "schedule": "50 5 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/collect",
+      "requestMethod": "POST"
+    },
+    "collect-am-3": {
+      "schedule": "10 6 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/collect",
+      "requestMethod": "POST"
+    },
+    "screen-am": {
+      "schedule": "30 6 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/screen",
+      "requestMethod": "POST"
+    },
+    "score-am": {
+      "schedule": "50 6 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/score",
+      "requestMethod": "POST"
+    },
+    "crew": {
+      "schedule": "10 7 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/crew",
+      "requestMethod": "POST"
+    },
+    "digest-am": {
+      "schedule": "30 7 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/digest",
+      "requestMethod": "POST"
+    },
+    "collect-pm-1": {
+      "schedule": "30 17 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/collect",
+      "requestMethod": "POST"
+    },
+    "collect-pm-2": {
+      "schedule": "50 17 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/collect",
+      "requestMethod": "POST"
+    },
+    "screen-pm": {
+      "schedule": "10 18 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/screen",
+      "requestMethod": "POST"
+    },
+    "score-pm": {
+      "schedule": "30 18 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/score",
+      "requestMethod": "POST"
+    },
+    "digest-pm": {
+      "schedule": "50 18 * * *",
+      "timezone": "Europe/Vienna",
+      "path": "/api/cron/digest",
+      "requestMethod": "POST"
+    }
+  }
+}

@@ -46,3 +46,24 @@ jobs:
       - run: pip install -e ".[dev,postgres]"
       - run: cp candidate_profile.example.yaml data/candidate_profile.yaml
       - run: pytest
+
+  vercel-bundle:
+    # Installs exactly what Vercel installs (requirements.txt, Python 3.12) and
+    # imports the function from outside the repository, without the package installed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m venv /tmp/vercel-venv
+      - run: /tmp/vercel-venv/bin/pip install -r requirements.txt
+      - run: python -c "import json; json.load(open('vercel.json'))"
+      - working-directory: /tmp
+        env:
+          VERCEL: "1"
+        run: >-
+          /tmp/vercel-venv/bin/python -I -c "import importlib.util as u;
+          s = u.spec_from_file_location('index', '${{ github.workspace }}/api/index.py');
+          m = u.module_from_spec(s); s.loader.exec_module(m);
+          assert {r.path for r in m.app.routes} >= {'/api/health', '/api/telegram'}"

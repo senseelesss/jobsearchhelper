@@ -216,10 +216,8 @@ def _daily(args, settings):
             return collect_board(board_client, boards_by_url[url])
         return collect_search(client, url, limit=args.limit, max_pages=args.pages, details=args.details)
     def email_fetcher():
-        from job_radar.gmail import gmail_service, fetch_messages
-        if not settings.token_path.is_file():
-            raise RuntimeError("Authorize Gmail interactively with backfill before daily runs")
-        service = gmail_service(settings.credentials_path, settings.token_path, interactive=False)
+        from job_radar.gmail import fetch_messages
+        service = _unattended_gmail(settings, "Authorize Gmail interactively with backfill before daily runs")
         return fetch_messages(service, "newer_than:10d (from:jobalerts-noreply@linkedin.com OR from:donotreply@jobalert.indeed.com)", limit=args.email_limit)
     provider = None
     profile = None
@@ -269,6 +267,89 @@ def _daily(args, settings):
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] != "success":
         raise SystemExit(1)
+
+
+def _unattended_gmail(settings, missing_message):
+    """GMAIL_TOKEN_JSON (serverless) wins; otherwise the local token file. Never prompts."""
+    from job_radar.gmail import gmail_service, gmail_service_from_token_json
+
+    if settings.gmail_token_json:
+        return gmail_service_from_token_json(settings.gmail_token_json)
+    if not settings.token_path.is_file():
+        raise RuntimeError(missing_message)
+    return gmail_service(settings.credentials_path, settings.token_path, interactive=False)
+
+
+def _stage(args, settings):
+    from dataclasses import replace
+
+    from job_radar.stages import production_deps, run_stage
+
+    if args.database:
+        from job_radar.db import database_target, is_postgres_url
+
+        target = database_target(args.database)
+        settings = replace(
+            settings,
+            database_url=target if is_postgres_url(target) else "",
+            database_path=Path(settings.database_path if is_postgres_url(target) else target),
+        )
+    deps = production_deps(settings)
+    if args.no_telegram:
+        deps.telegram = None
+    result = run_stage(args.name, deps, budget_seconds=args.budget)
+    print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    if result["status"] in {"failed", "busy"}:
+        raise SystemExit(1)
+
+
+def _gmail_token_export(args, settings):
+    import sys
+
+    from job_radar.gmail import export_token_json
+
+    path = Path(args.token) if args.token else settings.token_path
+    value = export_token_json(path)
+    print(
+        "WARNING: the next line is a Gmail refresh token (read-only Gmail access). Treat it "
+        "as a password: paste it only into the GMAIL_TOKEN_JSON environment variable "
+        "(e.g. `job-radar gmail-token-export | vercel env add GMAIL_TOKEN_JSON production`). "
+        "Never commit it or share it in chat.",
+        file=sys.stderr,
+    )
+    print(value)
+
+
+def _telegram_webhook(args, settings):
+    from urllib.parse import urlsplit
+
+    from job_radar.telegram import WEBHOOK_ALLOWED_UPDATES as ALLOWED_UPDATES
+    from job_radar.telegram import TelegramApiClient
+
+    if not settings.telegram_bot_token:
+        raise ValueError("Set TELEGRAM_BOT_TOKEN")
+    client = TelegramApiClient(settings.telegram_bot_token)
+    if args.command == "telegram-webhook-set":
+        url = urlsplit(args.url)
+        if url.scheme != "https" or not url.hostname or url.path.rstrip("/") != "/api/telegram":
+            raise ValueError("--url must be https://<host>/api/telegram")
+        if len(settings.telegram_webhook_secret) < 16:
+            raise ValueError("Set TELEGRAM_WEBHOOK_SECRET (16+ chars of A-Z, a-z, 0-9, _ or -)")
+        client.set_webhook(
+            args.url, settings.telegram_webhook_secret, ALLOWED_UPDATES,
+            drop_pending_updates=False,
+        )
+        print(f"Webhook set to {url.scheme}://{url.hostname}{url.path}; "
+              f"allowed updates: {', '.join(ALLOWED_UPDATES)}")
+        print("telegram-poll no longer receives updates while a webhook is set.")
+        return
+    info = client.webhook_info()
+    host = urlsplit(info.get("url") or "").hostname or "(none)"
+    print(f"Webhook host: {host}")
+    print(f"Pending updates: {info.get('pending_update_count', 0)}")
+    print(f"Allowed updates: {', '.join(info.get('allowed_updates') or ['default'])}")
+    if info.get("last_error_message"):
+        print(f"Last error: {info['last_error_message']} (at {info.get('last_error_date')})")
 
 
 def _load_boards(path, initial_errors, database=None):
@@ -364,11 +445,9 @@ def _crew(args, settings):
 
     def replies():
         from job_radar.agents.inbox import gmail_query
-        from job_radar.gmail import fetch_messages, gmail_service
+        from job_radar.gmail import fetch_messages
 
-        if not settings.token_path.is_file():
-            raise RuntimeError("Authorize Gmail interactively with backfill first")
-        service = gmail_service(settings.credentials_path, settings.token_path, interactive=False)
+        service = _unattended_gmail(settings, "Authorize Gmail interactively with backfill first")
         return fetch_messages(service, gmail_query(args.inbox_days), limit=args.inbox_limit)
 
     verifier = None
@@ -400,10 +479,19 @@ def _crew(args, settings):
 
 
 def _application_set(args, settings):
-    from job_radar.runner import RunLock, run_lock_path
+    from job_radar.locks import RunLock, run_lock_path
     path = _database(args, settings)
-    with RunLock(run_lock_path(path)), JobRepository(path) as repository:
-        result = repository.set_application(args.key, args.state, args.request_id, note=args.note)
+    with JobRepository(path) as repository:
+        if repository.is_postgres:
+            # Ledger writes are serialized per vacancy in Postgres; no pipeline lease needed.
+            result = repository.set_application(
+                args.key, args.state, args.request_id, note=args.note
+            )
+        else:
+            with RunLock(run_lock_path(path)):
+                result = repository.set_application(
+                    args.key, args.state, args.request_id, note=args.note
+                )
     print(f"Application status: {result}")
 
 
@@ -1038,6 +1126,25 @@ def parser() -> argparse.ArgumentParser:
             config.add_argument("--file", required=True)
         config.add_argument("--database", help=DATABASE_HELP)
 
+    stage = commands.add_parser(
+        "stage", help="Run one serverless stage locally (same code as /api/cron/<stage>)"
+    )
+    stage.add_argument("name", choices=("collect", "screen", "score", "crew", "digest",
+                                        "maintenance"))
+    stage.add_argument("--database", help=DATABASE_HELP)
+    stage.add_argument("--budget", type=float, help="Time budget in seconds (default 240)")
+    stage.add_argument("--no-telegram", action="store_true", help="Preview only; send nothing")
+    token_export = commands.add_parser(
+        "gmail-token-export",
+        help="Print the local Gmail token as a GMAIL_TOKEN_JSON value (stdout only)",
+    )
+    token_export.add_argument("--token", help="Token file (default: JOB_RADAR_TOKEN)")
+    webhook_set = commands.add_parser(
+        "telegram-webhook-set", help="Point the bot's webhook at /api/telegram"
+    )
+    webhook_set.add_argument("--url", required=True, help="https://<host>/api/telegram")
+    commands.add_parser("telegram-webhook-info", help="Show webhook host, backlog and last error")
+
     backfill = commands.add_parser("backfill")
     backfill.add_argument("--days", type=int, default=10)
     backfill.add_argument("--query")
@@ -1114,6 +1221,12 @@ def main() -> None:
         _crew(args, settings)
     elif args.command == "application-set":
         _application_set(args, settings)
+    elif args.command == "stage":
+        _stage(args, settings)
+    elif args.command == "gmail-token-export":
+        _gmail_token_export(args, settings)
+    elif args.command in {"telegram-webhook-set", "telegram-webhook-info"}:
+        _telegram_webhook(args, settings)
     elif args.command == "config-push":
         _config_push(args, settings)
     elif args.command == "config-show":
