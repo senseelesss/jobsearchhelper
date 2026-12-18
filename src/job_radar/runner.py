@@ -1,6 +1,3 @@
-import fcntl
-import hashlib
-import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,44 +17,14 @@ from job_radar.matching import (
 )
 from job_radar.models import EmailMessage, Job
 from job_radar.parsers import parse_email
-from job_radar.db import is_postgres_url
+from job_radar.locks import (  # noqa: F401 - re-exported
+    RunAlreadyActiveError,
+    RunLock,
+    run_lock_path,
+)
 from job_radar.storage import JobRepository
 from job_radar.availability import group_expired
 from job_radar.telegram import TelegramTransport, send_cards
-
-
-class RunAlreadyActiveError(RuntimeError):
-    pass
-
-
-class RunLock:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.file: Any | None = None
-
-    def __enter__(self) -> "RunLock":
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.file = self.path.open("a+")
-        try:
-            fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            self.file.close()
-            raise RunAlreadyActiveError("another job-radar run is active") from error
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        if self.file is not None:
-            fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
-            self.file.close()
-
-
-def run_lock_path(database: Path | str) -> Path:
-    """Host-local lock file guarding one pipeline run per database."""
-    if isinstance(database, str) and is_postgres_url(database):
-        digest = hashlib.sha256(database.encode()).hexdigest()[:16]
-        return Path(tempfile.gettempdir()) / f"job-radar-{digest}.run.lock"
-    database = Path(database)
-    return database.with_suffix(database.suffix + ".run.lock")
 
 
 @dataclass(frozen=True, slots=True)

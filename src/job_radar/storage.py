@@ -241,6 +241,52 @@ CREATE TABLE IF NOT EXISTS ai_spend_ledger (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_spend_ledger_day ON ai_spend_ledger(day);
+CREATE TABLE IF NOT EXISTS schema_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stage_leases (
+    lock_name TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stage_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_window TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_stage_runs_stage ON stage_runs(stage, id);
+CREATE TABLE IF NOT EXISTS collect_progress (
+    run_window TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    inserted INTEGER NOT NULL DEFAULT 0,
+    changed INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_window, source)
+);
+CREATE TABLE IF NOT EXISTS telegram_updates (
+    update_id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS health_signals (
+    signal TEXT PRIMARY KEY,
+    active INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS daily_alert_items (
     chat_hash TEXT NOT NULL,
     dedupe_key TEXT NOT NULL,
@@ -285,6 +331,28 @@ TELEGRAM_MIGRATION_COLUMNS = {
     "error": "TEXT NOT NULL DEFAULT ''",
     "updated_at": "TEXT NOT NULL DEFAULT ''",
 }
+
+
+# Bump when _migrate() gains a new data fix that must run on existing databases.
+MIGRATION_REVISION = 1
+
+
+def _schema_version() -> str:
+    """Fingerprint of the DDL and additive migrations; a new value forces setup."""
+    material = json.dumps(
+        [
+            SCHEMA,
+            MIGRATION_COLUMNS,
+            CACHE_MIGRATION_COLUMNS,
+            TELEGRAM_MIGRATION_COLUMNS,
+            MIGRATION_REVISION,
+        ],
+        sort_keys=True,
+    )
+    return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+SCHEMA_VERSION = _schema_version()
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,11 +417,19 @@ class JobRepository:
     def __init__(self, path: str | Path) -> None:
         target = resolve_database(path)
         self.target = target
+        # True when this connection ran DDL/migrations (cold start on an old schema).
+        self.schema_setup_ran = False
         if isinstance(target, str):
             self.dialect = "postgres"
             self.connection = PostgresConnection(target)
+            # Serverless cold start: one cheap read skips DDL and migrations.
+            if self._schema_current():
+                return
             self.connection.execute("BEGIN")
             self.connection.execute("SELECT pg_advisory_xact_lock(?)", (SCHEMA_LOCK_ID,))
+            if self._schema_current():  # Another instance finished setup meanwhile.
+                self.connection.commit()
+                return
             for statement in split_statements(postgres_ddl(SCHEMA)):
                 self.connection.execute(statement)
             self._migrate()
@@ -366,8 +442,26 @@ class JobRepository:
         self.connection.execute("PRAGMA busy_timeout = 5000")
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA journal_mode = WAL")
+        if self._schema_current():
+            return
         self.connection.executescript(SCHEMA)
         self._migrate()
+
+    def _schema_current(self) -> bool:
+        if self.is_postgres:
+            exists = self.connection.execute(
+                "SELECT to_regclass(?)", ("schema_meta",)
+            ).fetchone()[0]
+        else:
+            exists = self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+            ).fetchone()
+        if not exists:
+            return False
+        row = self.connection.execute(
+            "SELECT meta_value FROM schema_meta WHERE meta_key = 'schema_version'"
+        ).fetchone()
+        return bool(row) and row[0] == SCHEMA_VERSION
 
     @property
     def is_postgres(self) -> bool:
@@ -520,6 +614,12 @@ class JobRepository:
                 ),
             )
         self._migrate_legacy_application_packages()
+        self.connection.execute(
+            """INSERT INTO schema_meta (meta_key, meta_value) VALUES ('schema_version', ?)
+            ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value""",
+            (SCHEMA_VERSION,),
+        )
+        self.schema_setup_ran = True
         self.connection.commit()
 
     def _migrate_legacy_application_packages(self) -> None:
@@ -1022,6 +1122,9 @@ class JobRepository:
             """,
             values,
         )
+        # Legacy packages are mirrored into scores/drafts at once; reconnects skip
+        # migrations while the schema version is current.
+        self._migrate_legacy_application_packages()
         self.connection.commit()
 
     def application_packages(self) -> list[dict[str, Any]]:
@@ -1735,3 +1838,214 @@ class JobRepository:
         return float(row[0] or 0)
 
     # ---------------------- end of M3/M4 agent block -------------------
+
+    # ------------------------------------------------------------------
+    # M5/M6 serverless operation: leases, stage runs, collection progress,
+    # webhook idempotency and health signals. Portable SQL only.
+    # ------------------------------------------------------------------
+    def acquire_lease(self, name: str, owner: str, ttl_seconds: float) -> bool:
+        """Take ``name`` for ``owner`` unless another live owner holds it.
+
+        One statement decides atomically on both backends: an expired lease is
+        overwritten, a live one is left untouched (rowcount 0).
+        """
+        now = datetime.now(timezone.utc)
+        expires = datetime.fromtimestamp(now.timestamp() + ttl_seconds, timezone.utc)
+        with self.connection:
+            changed = self.connection.execute(
+                """
+                INSERT INTO stage_leases (lock_name, owner, acquired_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(lock_name) DO UPDATE SET
+                    owner = excluded.owner,
+                    acquired_at = excluded.acquired_at,
+                    expires_at = excluded.expires_at
+                WHERE stage_leases.expires_at < excluded.acquired_at
+                """,
+                (name, owner, now.isoformat(), expires.isoformat()),
+            ).rowcount
+        return bool(changed)
+
+    def release_lease(self, name: str, owner: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM stage_leases WHERE lock_name = ? AND owner = ?", (name, owner)
+            )
+
+    def lease(self, name: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM stage_leases WHERE lock_name = ?", (name,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def start_stage_run(self, run_window: str, stage: str) -> int:
+        cursor = self.connection.execute(
+            "INSERT INTO stage_runs (run_window, stage, started_at, status) "
+            "VALUES (?, ?, ?, 'running')" + (" RETURNING id" if self.is_postgres else ""),
+            (run_window, stage, _now()),
+        )
+        run_id = cursor.fetchone()[0] if self.is_postgres else cursor.lastrowid
+        self.connection.commit()
+        return int(run_id)
+
+    def finish_stage_run(
+        self, run_id: int, status: str, detail: dict[str, Any], error: str = ""
+    ) -> None:
+        self.connection.execute(
+            "UPDATE stage_runs SET ended_at = ?, status = ?, detail_json = ?, error = ? "
+            "WHERE id = ?",
+            (_now(), status, json.dumps(detail, sort_keys=True, default=str), error[:2000],
+             run_id),
+        )
+        self.connection.commit()
+
+    def interrupt_stale_stage_runs(self, stage_names: Iterable[str], started_before: str) -> int:
+        names = tuple(stage_names)
+        if not names:
+            return 0
+        placeholders = ",".join("?" for _ in names)
+        count = self.connection.execute(
+            f"""UPDATE stage_runs SET status = 'interrupted', ended_at = ?,
+            error = 'Previous invocation stopped before completion'
+            WHERE status = 'running' AND started_at < ? AND stage IN ({placeholders})""",
+            (_now(), started_before, *names),
+        ).rowcount
+        self.connection.commit()
+        return int(count or 0)
+
+    def stage_runs(self, limit: int = 50, stage: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM stage_runs"
+        parameters: tuple[Any, ...] = ()
+        if stage:
+            query += " WHERE stage = ?"
+            parameters = (stage,)
+        query += " ORDER BY id DESC LIMIT ?"
+        rows = self.connection.execute(query, (*parameters, int(limit))).fetchall()
+        return [dict(row) for row in rows]
+
+    def earliest_stage_run_at(self) -> str | None:
+        row = self.connection.execute("SELECT MIN(started_at) FROM stage_runs").fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def stage_names(self) -> list[str]:
+        return [
+            str(row[0])
+            for row in self.connection.execute("SELECT DISTINCT stage FROM stage_runs")
+        ]
+
+    def last_stage_run(
+        self, stage: str, statuses: Iterable[str], run_window: str | None = None
+    ) -> dict[str, Any] | None:
+        names = tuple(statuses)
+        placeholders = ",".join("?" for _ in names)
+        query = f"SELECT * FROM stage_runs WHERE stage = ? AND status IN ({placeholders})"
+        parameters: tuple[Any, ...] = (stage, *names)
+        if run_window is not None:
+            query += " AND run_window = ?"
+            parameters += (run_window,)
+        row = self.connection.execute(query + " ORDER BY id DESC LIMIT 1", parameters).fetchone()
+        return dict(row) if row else None
+
+    def collect_progress(self, run_window: str) -> dict[str, dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT * FROM collect_progress WHERE run_window = ? ORDER BY source",
+            (run_window,),
+        ).fetchall()
+        return {str(row["source"]): dict(row) for row in rows}
+
+    def record_collect_progress(
+        self,
+        run_window: str,
+        source: str,
+        *,
+        status: str,
+        item_count: int = 0,
+        inserted: int = 0,
+        changed: int = 0,
+        error: str = "",
+    ) -> None:
+        """Upsert one source's outcome for the window; attempts accumulate."""
+        self.connection.execute(
+            """
+            INSERT INTO collect_progress (
+                run_window, source, status, attempts, item_count, inserted, changed,
+                error, updated_at
+            ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_window, source) DO UPDATE SET
+                status = excluded.status,
+                attempts = collect_progress.attempts + 1,
+                item_count = excluded.item_count,
+                inserted = collect_progress.inserted + excluded.inserted,
+                changed = collect_progress.changed + excluded.changed,
+                error = excluded.error,
+                updated_at = excluded.updated_at
+            """,
+            (run_window, source, status, item_count, inserted, changed, error[:500], _now()),
+        )
+        self.connection.commit()
+
+    def claim_telegram_update(self, update_id: int, kind: str) -> str:
+        """Return 'new' for a first delivery, else the stored status ('done'/'processing')."""
+        now = _now()
+        with self.connection:
+            inserted = self.connection.execute(
+                """INSERT INTO telegram_updates (update_id, kind, status, received_at, updated_at)
+                VALUES (?, ?, 'processing', ?, ?) ON CONFLICT(update_id) DO NOTHING""",
+                (int(update_id), kind, now, now),
+            ).rowcount
+        if inserted:
+            return "new"
+        row = self.connection.execute(
+            "SELECT status FROM telegram_updates WHERE update_id = ?", (int(update_id),)
+        ).fetchone()
+        return str(row[0]) if row else "new"
+
+    def finish_telegram_update(self, update_id: int, status: str) -> None:
+        self.connection.execute(
+            "UPDATE telegram_updates SET status = ?, updated_at = ? WHERE update_id = ?",
+            (status, _now(), int(update_id)),
+        )
+        self.connection.commit()
+
+    def set_health_signal(self, signal: str, active: bool, detail: str = "") -> None:
+        self.connection.execute(
+            """INSERT INTO health_signals (signal, active, detail, updated_at)
+            VALUES (?, ?, ?, ?) ON CONFLICT(signal) DO UPDATE SET
+            active = excluded.active, detail = excluded.detail,
+            updated_at = excluded.updated_at""",
+            (signal, int(active), detail[:300], _now()),
+        )
+        self.connection.commit()
+
+    def health_signals(self) -> dict[str, dict[str, Any]]:
+        return {
+            str(row["signal"]): dict(row)
+            for row in self.connection.execute("SELECT * FROM health_signals")
+        }
+
+    def unknown_notification_count(self) -> int:
+        return int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM notification_outbox WHERE status = 'unknown'"
+            ).fetchone()[0]
+        )
+
+    def dedupe_keys(self) -> list[str]:
+        return [str(row[0]) for row in self.connection.execute("SELECT dedupe_key FROM jobs")]
+
+    def prune_operational(self, before: str) -> dict[str, int]:
+        """Drop old webhook/progress/stage bookkeeping; never touches vacancies or ledger."""
+        counts = {}
+        with self.connection:
+            for table, column in (
+                ("telegram_updates", "received_at"),
+                ("collect_progress", "updated_at"),
+                ("stage_runs", "started_at"),
+            ):
+                counts[table] = int(
+                    self.connection.execute(
+                        f"DELETE FROM {table} WHERE {column} < ?", (before,)
+                    ).rowcount
+                    or 0
+                )
+        return counts
