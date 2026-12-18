@@ -1,4 +1,104 @@
-# Production launch audit — 2026-11-05
+# Production audit
+
+Current production target: Vercel (one FastAPI function, Vercel Schedules) with
+Neon Postgres — see [MVP.md](MVP.md) and [DEPLOY_VERCEL.md](DEPLOY_VERCEL.md). The
+2026-11-05 audit further below covers the earlier local/Ubuntu self-hosted path and
+is kept as a historical record.
+
+## Security review — Vercel production (2026-12-18)
+
+Scope: everything added since `261e3ba` (Postgres layer, ATS sources, triage/scout,
+FastAPI app, stages, leases, webhook, health, export links, packaging) plus the
+surfaces they reuse (HTTP client, Telegram transport, prompts). Method: code
+review, regression tests (`tests/test_security.py`, `tests/test_http.py`,
+`tests/test_serverless.py`) and a local uvicorn smoke run against PostgreSQL with
+external credentials unset. Nothing was deployed; no calls were made to job sites,
+Telegram, Gmail, Vercel or AI.
+
+### Findings and fixes
+
+| # | Severity | Finding | Status |
+| --- | --- | --- | --- |
+| 1 | Medium | Redirect-based SSRF: `HttpClient` followed redirects to any host (loopback, link-local metadata, the Lambda runtime API) before the ATS/search code compared the final host | **Fixed**: start URLs and every redirect target must be public HTTP(S) DNS names (no IP literals, `localhost`, `.local/.internal`, credentials); refused redirects are not retried |
+| 2 | Medium | Privacy: the weekly Telegram backup (on by default) shipped the private profile and full database to Telegram's cloud | **Fixed**: opt-in `JOB_RADAR_TELEGRAM_BACKUP=true`; Neon point-in-time recovery is the primary backup |
+| 3 | Low | `/api/export.xlsx` with a non-ASCII `sig` raised `TypeError` in `hmac.compare_digest(str, str)` → 500 | **Fixed**: ASCII/length validation and bytes comparison → 403 |
+| 4 | Low | Public `/api/health` exposed operational detail (last collect time, failing stage names, outbox counts) | **Fixed**: public body is `status` + names of failing checks; full checks need the cron Bearer (also in `/api/status`) |
+| 5 | Low | Webhook parsed bodies of any size | **Fixed**: 64 KB cap → 413 before JSON parsing (after the secret check); `update_id` must be a real integer |
+| 6 | Low | Webhook without `TELEGRAM_BOT_TOKEN` failed after receipt, so each update was lost after one retry | **Fixed**: 503 before claiming the update; Telegram retries until configured |
+| 7 | Low | Unhandled exceptions (e.g. invalid `DATABASE_URL` in settings) used the framework's plain 500 | **Fixed**: global handler returns `{"error": "internal error"}` and logs only the exception type |
+| 8 | Low | Prompt injection: the draft prompt did not mark vacancy text as untrusted; coach keywords were URL-quoted with `/` kept; card URL buttons accepted any scheme | **Fixed**: draft prompt v2 (`application-draft-v2-untrusted-vacancy`, cached drafts regenerate), full percent-encoding of keywords, URL buttons only for http(s) |
+| 9 | Info | `.gitignore` covered `.env`/`.env.local` only | **Fixed**: `.env.*` (except `.env.example`), `*.db`; `.vercelignore` already excluded `.env*`, `data/`, `secrets/`, `outputs/`, `*.db`, tests |
+
+### Reviewed without changes
+
+- **Endpoint auth:** cron and `/api/status` require `Authorization: Bearer
+  $CRON_SECRET` (constant-time, refused with 503 when unset); webhook requires the
+  `X-Telegram-Bot-Api-Secret-Token` header (constant-time) and processes only the
+  configured `TELEGRAM_CHAT_ID`; `/docs`, `/redoc`, `/openapi.json` are disabled;
+  responses are `Cache-Control: no-store`; error bodies carry safe labels only.
+- **Export links:** HMAC-SHA256 over the expiry, 7-day TTL, never honoured more than
+  8 days ahead, key `EXPORT_SIGNING_KEY` or domain-separated from `CRON_SECRET`.
+  Tampering with `exp`/`sig` → 403. *Accepted risk:* a link is a bearer capability
+  that can be replayed until it expires and appears in Vercel request logs (project
+  members only); rotating the signing key revokes all links.
+- **Webhook idempotency:** `update_id` claim (`processing/done/failed/abandoned`),
+  one retry then abandon; Applied/Skip go through the ledger keyed by
+  `telegram:<callback id>`, so redeliveries and concurrent duplicates are replays.
+  Callback data must match strict patterns (`applyjob|skipjob:<key>`,
+  `cover|applied|skipped:semantic-<hex>`); injected values only produce
+  "Unknown action"/"Vacancy unavailable". Use a private chat: in a group every
+  member of `TELEGRAM_CHAT_ID` could press the buttons.
+- **SQL:** all values are bound parameters; `db.translate_sql` only rewrites
+  placeholders outside quoted literals. Interpolated identifiers come from code
+  constants (migration column maps, fixed table lists, `GREATEST/MAX`), and backup
+  table names from the catalogue are quoted. The schema-version shortcut re-checks
+  under `pg_advisory_xact_lock`, so concurrent cold starts run DDL once; a rollback
+  to older code re-runs the additive setup harmlessly. Leases: one atomic upsert
+  takes only an expired lease; release deletes only the caller's owner row; TTL
+  330 s exceeds the 300 s function limit (clock skew between instances is
+  tolerated by that margin).
+- **ATS URLs:** slugs are validated (`[A-Za-z0-9][A-Za-z0-9._-]{0,99}`; Recruitee and
+  Personio slugs must be DNS labels) and percent-encoded into fixed vendor hosts;
+  responses from another host or over non-HTTPS are failures. Personio XML with
+  `DOCTYPE`/`ENTITY` is refused before parsing, and documents are size-capped.
+  Saved search URLs are limited to karriere.at/LinkedIn HTTPS search paths.
+- **Model output:** triage, score, draft, coach and scout answers are strict
+  Pydantic schemas (`extra="forbid"`, literals, bounded fields). Agents never apply
+  or message employers. Scout proposals become watchlist entries only after a
+  deterministic ATS API probe (`success` and ≥ 1 Austria posting), capped per run
+  and in total, and only with `JOB_RADAR_SCOUT_AUTO_ADD=true`; coach searches pass
+  `validate_search_url`. Triage never promotes hard-rule rejections.
+- **Telegram output:** plain text (no `parse_mode`), so vacancy text cannot inject
+  markup; messages and callback data are length-bounded.
+- **Secrets and PII:** logs are one JSON line with stage/status/counts; errors are
+  exception type labels; Gmail/Telegram/OpenAI errors never include bodies or
+  tokens; `gmail-token-export` prints the token only to stdout with a warning;
+  `telegram-webhook-info` prints the host only. `git grep` of tracked files and
+  fixtures found no real e-mail addresses, tokens, keys or chat IDs (only
+  placeholders such as `user:password@host` and synthetic fixtures).
+
+### Residual risks (live-only or accepted)
+
+- Not verified live: Vercel build/dependency resolution and FastAPI entrypoint
+  detection, schedule delivery with the Bearer header on `path` targets, Hobby
+  jitter, Neon pooled connections, Telegram webhook delivery, Gmail refresh from
+  `GMAIL_TOKEN_JSON` (and the 7-day expiry of OAuth apps left in *Testing*), real
+  stage durations, LinkedIn/karriere reachability from Vercel IPs.
+- `path` schedule targets are publicly reachable and depend on `CRON_SECRET`
+  strength; a 32-byte random value is required in practice.
+- DNS rebinding is not covered by the SSRF guard (it checks names, not resolved
+  addresses); the start hosts are fixed vendor domains, so exposure is limited.
+- Model output is shown to the owner (cover letters, triage reasons); a manipulated
+  vacancy can still influence that text. Nothing is sent to employers automatically.
+- Ambiguous Telegram deliveries (`unknown`) need manual reconciliation (runbook).
+
+## Historical: local/Ubuntu launch audit — 2026-11-05
+
+> Historical record of the self-hosted (SQLite, Ubuntu/systemd) path. Statements
+> below about an Ubuntu host, single-machine SQLite persistence, missing off-host
+> backups and dead-man monitoring describe that path; for the Vercel production
+> target they are superseded by Neon PITR, Vercel Schedules, `/api/health` with an
+> external monitor and the security review above.
 
 Scope: existing Python/SQLite MVP, local live checks and prepared Ubuntu deployment.
 No agent, new source, host provisioning or remote infrastructure changes.
@@ -8,7 +108,7 @@ Final verification: **174 tests passed**, both in the working project and in a
 separate publishable copy using the blank profile template; Ruff, shell syntax
 and diff whitespace checks passed. Ubuntu/systemd execution remains untested.
 
-## Three highest-priority findings at entry
+### Three highest-priority findings at entry
 
 1. Daily notification identity was chat+day only. Every next day selected the same
    unresolved vacancies again. Fixed with additive per-chat native/semantic alert
@@ -23,7 +123,7 @@ and diff whitespace checks passed. Ubuntu/systemd execution remains untested.
    Units and configurable bounded launcher are prepared. Deployment is still
    pending approval and actual Ubuntu verification.
 
-## What already worked and was retained
+### What already worked and was retained
 
 - Gmail readonly API, deterministic LinkedIn/Indeed email extraction, source-native
   keys, field-preserving upserts, observations and older-email overwrite protection.
@@ -35,7 +135,7 @@ and diff whitespace checks passed. Ubuntu/systemd execution remains untested.
 - Daily outbox, safe Telegram transport error labels, callback offsets, SQLite WAL,
   busy timeout, run lock, additive migrations and consistent local backups.
 
-## Hardening and verified implementation findings
+### Hardening and verified implementation findings
 
 | Area | Verified behaviour after changes | Remaining limit |
 | --- | --- | --- |
@@ -57,7 +157,7 @@ notification behavior and the old send-then-save path can duplicate after a cras
 The new daily path consults acknowledged legacy deliveries; the reverse path is
 not a cross-scheduler duplicate guarantee. No architecture rewrite was attempted.
 
-## LLM reliability and costs
+### LLM reliability and costs
 
 The existing `gpt-5.4-nano` remains selectable. Current official documentation lists
 $0.20 per million input tokens and $1.25 per million output tokens, and marks the
@@ -79,7 +179,7 @@ usage is counted. Errors without usage can incur unreported charges, so the
 estimate is not a billing guarantee or dollar ceiling. No live failures were
 forced against the paid API.
 
-## Live evidence (local macOS, isolated ignored DB)
+### Live evidence (local macOS, isolated ignored DB)
 
 Artifacts: `outputs/production-launch-smoke/`, per-run reports `runs/run-N.json`.
 They contain private operational data and are intentionally not committed.
@@ -115,7 +215,7 @@ The original private local master history is outside this public branch and must
 never be pushed with --all/mirror. Current CI contains no live keys or private DB
 artifacts; its blank candidate profile is a template only.
 
-## Assumptions and outstanding launch gates
+### Assumptions and outstanding launch gates
 
 - No Ubuntu host has been selected/accessed or modified. Python 3.12 dependencies,
   Chromium OS libraries, board access from that IP, systemd verify/runtime,
