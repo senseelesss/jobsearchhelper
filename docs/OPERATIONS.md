@@ -78,8 +78,9 @@ Connections skip schema setup while `schema_meta.schema_version` matches the cod
 
 ## Serverless operation (Vercel)
 
-Implemented and tested with fakes only; nothing is deployed. The step-by-step
-deployment guide is a separate document (M7).
+Implemented and tested with fakes only; nothing is deployed. Step-by-step
+deployment (Ukrainian): [DEPLOY_VERCEL.md](DEPLOY_VERCEL.md); security review:
+[PRODUCTION_AUDIT.md](PRODUCTION_AUDIT.md#security-review--vercel-production-2026-12-18).
 
 `api/index.py` exposes the FastAPI app from `job_radar.web`; all behaviour lives
 in `job_radar.stages` (one function per stage) and the existing modules. Vercel
@@ -92,14 +93,16 @@ Playwright is never used on Vercel. Files are written only to `/tmp/job-radar`
 
 | Endpoint | Auth | Purpose |
 | --- | --- | --- |
-| `GET /api/health` | none | 200 when healthy, 503 otherwise (uptime monitor); statuses and counts only |
+| `GET /api/health` | none (details: Bearer `CRON_SECRET`) | 200 when healthy, 503 otherwise (uptime monitor); public body is only `status` and the names of failing checks |
 | `GET\|POST /api/cron/{stage}` | `Authorization: Bearer $CRON_SECRET` | run one stage; 409 busy, 500 failed |
 | `POST /api/telegram` | `X-Telegram-Bot-Api-Secret-Token` | webhook: Applied/Skip callbacks, `/status`, `/export` |
 | `GET /api/status` | Bearer `CRON_SECRET` | recent stage runs, collection progress, health |
 | `GET /api/export.xlsx?exp=&sig=` | HMAC link | current review workbook |
 
-Unset `CRON_SECRET` or `TELEGRAM_WEBHOOK_SECRET` makes the matching endpoints
-refuse (503). Secrets are compared in constant time.
+Unset `CRON_SECRET`, `TELEGRAM_WEBHOOK_SECRET` or `TELEGRAM_BOT_TOKEN` makes the
+matching endpoints refuse (503). Secrets are compared in constant time. Webhook
+bodies above 64 KB get 413 before parsing. Unexpected errors return
+`{"error": "internal error"}` (no exception text); `/docs` and OpenAPI are off.
 
 ### Stages
 
@@ -110,7 +113,7 @@ refuse (503). Secrets are compared in constant time.
 | `score` | AI scoring of eligible rows (`JOB_RADAR_SCORE_LIMIT`, default 0 = skipped) | cached scores, no new calls |
 | `crew` | writer, inbox, weekly coach and scout | each agent dedupes itself |
 | `digest` | one Telegram digest per window with a 7-day Excel link | outbox: never sent twice |
-| `maintenance` | health alerts, weekly gzipped JSON backup to Telegram, pruning after 60 days | backup once per ISO week |
+| `maintenance` | health alerts, opt-in weekly gzipped JSON backup to Telegram, pruning after 60 days | backup once per ISO week |
 
 A window is the Vienna date (morning) or `<date>-pm` after 14:00 (evening). The
 evening digest is only sent when it has new vacancies (`JOB_RADAR_EVENING_DIGEST`).
@@ -139,7 +142,8 @@ job-radar stage digest --database "$DATABASE_URL"
 | 06:50 | score | | 18:10 / 18:30 / 18:50 | screen / score / digest |
 
 Entries are 20 minutes apart, so the order holds even with the 15-minute jitter of
-the Hobby plan. The schedules use `path` targets: the single FastAPI function also
+the Hobby plan (a stage ends within 5 minutes; Hobby allows 100 static schedules per
+deployment, 13 are used). On Pro the jitter defaults to 1 minute. The schedules use `path` targets: the single FastAPI function also
 serves the webhook and health routes, which a private `schedule/v1beta` function
 cannot. Vercel sends `Authorization: Bearer $CRON_SECRET` to path targets, and the
 route rejects anything else. New static schedules start active in production only.
@@ -168,12 +172,13 @@ the first stage run), a stage failed or was interrupted twice in a row, a Telegr
 delivery is `unknown`, or Gmail needs re-authorization. After every stage the same
 conditions, plus a spent AI budget, produce Telegram alerts through the outbox at
 most once per condition per Vienna day (`alert:<condition>:<day>:<chat hash>`).
-Backups: rely on Neon point-in-time recovery; in addition `maintenance` sends a
-gzipped JSON export of every table to the owner chat once per ISO week (outbox key
+Backups: Neon point-in-time recovery is the primary backup. Optionally
+(`JOB_RADAR_TELEGRAM_BACKUP=true`, **off by default**) `maintenance` sends a gzipped
+JSON export of every table to the owner chat once per ISO week (outbox key
 `backup:<year>-W<week>:<chat hash>`; Telegram's bot upload limit is 50 MB). It
-contains the whole database, including private configuration, and goes only to
-the configured owner chat; disable with `JOB_RADAR_TELEGRAM_BACKUP=false`. Vercel
-Blob upload is not implemented. Each stage, webhook update and health failure
+contains the whole database, including the private profile, and then lives in
+Telegram's cloud; enable it only if that is acceptable. Vercel Blob upload is not
+implemented. Local `job-radar backup` / `daily` JSON exports remain available. Each stage, webhook update and health failure
 writes one JSON log line (stage, window, status, duration, counts, error count)
 without vacancy data, chat IDs or secrets.
 

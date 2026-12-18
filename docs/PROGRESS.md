@@ -1,7 +1,59 @@
 # Implementation and verification log
 
-As of 2026-11-05. This file records observed results separately from the target
-architecture. No claim of full unattended V1 completion is made.
+Last updated 2026-12-18 (wave 3). This file records observed results separately from
+the target architecture. No claim of full unattended V1 completion is made.
+
+## Wave 3: M7 docs + security review + final sandbox acceptance — 2026-12-18
+
+Security review of everything since `261e3ba`, recorded with severities in
+[PRODUCTION_AUDIT.md](PRODUCTION_AUDIT.md#security-review--vercel-production-2026-12-18).
+Fixed with regression tests (`tests/test_security.py`, `tests/test_http.py`):
+redirect-based SSRF in `HttpClient` (non-public start URLs and redirects to IP
+literals/localhost/internal names refused), weekly Telegram database backup made
+**opt-in** (`JOB_RADAR_TELEGRAM_BACKUP=true`; Neon PITR is primary), export-link
+`TypeError` → 500 on non-ASCII signatures (now 403), public `/api/health` reduced
+to status + failing check names (full checks with the cron Bearer), 64 KB webhook
+body cap (413), integer-only `update_id`, webhook 503 without a bot token (updates
+no longer burnt), generic JSON 500 without exception text, draft prompt v2 treats
+vacancy text as untrusted, fully encoded coach keywords, http(s)-only Telegram URL
+buttons, `.gitignore` for `.env.*`/`*.db`. `git grep` of tracked files and
+fixtures: no real e-mails, tokens, keys or chat IDs.
+
+M7 docs: [DEPLOY_VERCEL.md](DEPLOY_VERCEL.md) (Ukrainian runbook: prerequisites,
+import, Neon pooled/direct, every variable, `config-push`, `gmail-token-export`,
+first run, webhook, uptime monitor, seven-day checklist, rollback, cost,
+troubleshooting), README "Production on Vercel", MVP status table. Schedule/plan
+decision (checked against current Vercel Schedules limits): Hobby allows 100
+static schedules per deployment and always applies up to 15 min jitter; the 13
+schedules stay unchanged, 20 min apart, so order holds with jitter (stages end
+within 300 s; a rare overlap is `409 busy` and stages resume). Pro only tightens
+jitter. `path` targets stay (one FastAPI function serves schedule, webhook and
+health).
+
+Observed in the sandbox: Ruff passed; SQLite mode **406 passed, 13 skipped**;
+Postgres mode (local PostgreSQL 16) **419 passed**. A fresh Python 3.12.3 venv from
+`requirements.txt` only (fastapi 0.168.3, starlette 1.11.1, psycopg 3.3.10,
+pydantic 2.14.4, openai 2.54.0) imported `api/index.py` from outside the
+repository with `VERCEL=1`. Local end-to-end smoke: uvicorn from that venv against
+a fresh Postgres schema, `VERCEL=1`, secrets set, Telegram/Gmail/OpenAI unset,
+outbound proxies removed. Results: health 503 `collect` on a fresh DB; cron
+without/with wrong Bearer 401; unknown stage 404; `collect` with no sources 500
+(`failed`, "No sources configured"), twice → public health 503 `stages`;
+screen/score/crew/digest/maintenance 200 (score skipped, digest without
+Telegram, backup disabled); `/api/status` 401/200; webhook without bot token 503;
+with a fake bot token: no/wrong secret 401, foreign chat/callback, malformed,
+boolean `update_id` and unsupported kinds ignored with 200, 70 KB body 413;
+export: no/bad/non-ASCII/tampered signature 403, valid link 200 XLSX; `/docs` and
+`/openapi.json` 404; no tracebacks in the server log; no outbound requests.
+
+Still unverified (needs the owner's Vercel/Neon/Telegram/Google accounts): real
+Vercel build and FastAPI entrypoint detection, schedule delivery and the Bearer
+header on `path` targets, Hobby jitter in practice, Neon pooled endpoint, Telegram
+webhook delivery and button presses, Gmail refresh from `GMAIL_TOKEN_JSON`
+(including the 7-day expiry of OAuth apps left in *Testing*), real stage durations,
+LinkedIn/karriere reachability from Vercel IPs, live ATS boards, triage/scout
+quality and cost, alert delivery, uptime monitor, Neon PITR restore drill, and the
+seven-day unattended acceptance.
 
 ## Wave 2: M5 Vercel application + M6 reliability — 2026-12-18
 

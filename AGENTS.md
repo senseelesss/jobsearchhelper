@@ -10,8 +10,8 @@ The next milestone is reliable multi-source collection. Read `docs/MVP_AUDIT.md`
 distinguished from implemented behavior.
 The Vercel production MVP scope and stages are in `docs/MVP.md` (source of truth).
 Read `docs/PROGRESS.md` for verified live runs and current checkpoint status.
-Read `docs/PRODUCTION_AUDIT.md` and `docs/PRODUCTION_RUNBOOK.md` for the launch
-checkpoint. Production uses `daily`, not the legacy email-only `run`/`telegram-send`.
+Read `docs/PRODUCTION_AUDIT.md` (security review) and `docs/DEPLOY_VERCEL.md` for the
+Vercel production target; `docs/PRODUCTION_RUNBOOK.md` is the older Ubuntu path. Production uses `daily`, not the legacy email-only `run`/`telegram-send`.
 Do not deploy/enable remote services without owner approval. Ubuntu runtime,
 scheduled operation and seven-day acceptance remain unverified.
 Bounded pagination/details, saved search URLs, multi-source daily ingestion,

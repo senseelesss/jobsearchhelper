@@ -3,13 +3,25 @@
 Vacancy collector for Gmail alerts, direct LinkedIn/karriere.at searches and
 company career boards (ATS APIs).
 
-Production launch checkpoint (2026-11-05): local collection, two real AI scores,
-Telegram acknowledgement and restart replay are verified. Ubuntu hosting and
-scheduled operation are **not deployed or production-ready yet**.
-Read the [launch audit](docs/PRODUCTION_AUDIT.md) and
-[Ubuntu deployment runbook](docs/PRODUCTION_RUNBOOK.md). Use `daily` for production;
-the older email-only `run`/`telegram-send` commands below are separate workflows
-and must not be scheduled alongside it.
+## Production on Vercel
+
+The production target is Vercel (FastAPI function + Vercel Schedules) with Neon
+Postgres; scope and status: [docs/MVP.md](docs/MVP.md). Step-by-step deployment for
+a first-time Vercel user (Ukrainian): **[docs/DEPLOY_VERCEL.md](docs/DEPLOY_VERCEL.md)**
+— Neon, environment variables, `config-push`, `gmail-token-export`, first run,
+Telegram webhook, uptime monitor, seven-day acceptance, rollback, troubleshooting.
+Security review and residual risks: [PRODUCTION_AUDIT.md](docs/PRODUCTION_AUDIT.md).
+Not deployed yet: everything is verified with tests, a local Postgres and a local
+uvicorn smoke run only (see [PROGRESS.md](docs/PROGRESS.md)).
+
+The weekly Telegram database backup is **opt-in** (`JOB_RADAR_TELEGRAM_BACKUP=true`);
+Neon point-in-time recovery is the primary backup.
+
+Earlier local/Ubuntu checkpoint (2026-11-05, historical): local collection, two
+real AI scores, Telegram acknowledgement and restart replay were verified; the
+[Ubuntu runbook](docs/PRODUCTION_RUNBOOK.md) remains a self-hosted alternative.
+Locally use `daily`; the older email-only `run`/`telegram-send` commands below are
+separate workflows and must not be scheduled alongside it.
 
 The first command reads the last N days of Gmail alerts, extracts individual jobs,
 removes tracking parameters, deduplicates them by source ID, and stores them in SQLite.
@@ -19,7 +31,7 @@ removes tracking parameters, deduplicates them by source ID, and stores them in 
 `api/index.py` serves a FastAPI app for Vercel Functions (Python 3.12, 300 s):
 `/api/cron/{collect,screen,score,crew,digest,maintenance}` (Bearer `CRON_SECRET`),
 the Telegram webhook `/api/telegram`, `/api/health` (200/503 for an uptime
-monitor), `/api/status` and signed `/api/export.xlsx` links. Vercel Schedules in
+monitor; public body is status + failing check names only), `/api/status` and signed `/api/export.xlsx` links. Vercel Schedules in
 `vercel.json` run the stages in Europe/Vienna time against Postgres (Neon,
 `DATABASE_URL`). Stages are resumable and idempotent; the same code runs locally
 with `job-radar stage <name>`. Vercel installs `requirements.txt` (kept identical to
