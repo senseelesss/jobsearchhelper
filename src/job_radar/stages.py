@@ -8,7 +8,7 @@ previous one stopped and an invocation after completion is a cheap no-op.
 Stages: ``collect`` (Gmail + saved searches + ATS boards, per-window progress),
 ``screen`` (rules + optional AI triage), ``score``, ``crew`` (writer/inbox/coach/
 scout), ``digest`` (one Telegram digest per window) and ``maintenance`` (health
-alerts, weekly Telegram backup, pruning).
+alerts, opt-in weekly Telegram backup, pruning).
 
 A *window* is one collection round: the Vienna date for the morning round and
 ``<date>-pm`` after 14:00 for the optional evening round.
@@ -80,7 +80,9 @@ class StageOptions:
     coach_auto_add: bool = False
     scout_auto_add: bool = False
     scout_max_new: int = 5
-    telegram_backup: bool = True
+    # Opt-in (JOB_RADAR_TELEGRAM_BACKUP=true): the document holds the private profile
+    # and the full database. Neon point-in-time recovery is the primary backup.
+    telegram_backup: bool = False
     evening_digest: bool = True
     searches_file: str = "data/searches.yaml"
     companies_file: str = "data/companies.yaml"

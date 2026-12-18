@@ -1,6 +1,9 @@
 .DS_Store
 .env
-.env.local
+.env.*
+!.env.example
+*.db
+*.db-*
 .idea/
 .pytest_cache/
 .ruff_cache/
