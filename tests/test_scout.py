@@ -1,5 +1,3 @@
-import sys
-import types
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -179,24 +177,18 @@ def test_austria_relevance_uses_screening_location_terms():
     assert not austria_relevant("")
 
 
-def test_default_verifier_is_guarded_and_uses_ats_source(monkeypatch):
-    monkeypatch.setitem(sys.modules, "job_radar.sources.ats", None)
-    assert default_board_verifier() is None
+def test_default_verifier_uses_ats_source(monkeypatch):
+    from job_radar.sources import ats
 
     seen = {}
-    ats = types.ModuleType("job_radar.sources.ats")
-    companies = types.ModuleType("job_radar.companies")
 
-    def collect_board(client, board, limit):
+    def collect_board(client, board, *, limit):
         seen.update(board=board, limit=limit, client=client)
         jobs = (SimpleNamespace(location="Vienna, Austria"), SimpleNamespace(location="Wien"),
-                {"location": "Munich"})
+                SimpleNamespace(location="Munich"))
         return SimpleNamespace(status="success", jobs=jobs)
 
-    ats.collect_board = collect_board
-    companies.Company = lambda **kwargs: SimpleNamespace(**kwargs)
-    monkeypatch.setitem(sys.modules, "job_radar.sources.ats", ats)
-    monkeypatch.setitem(sys.modules, "job_radar.companies", companies)
+    monkeypatch.setattr(ats, "collect_board", collect_board)
     verify = default_board_verifier(client="fake-client", limit=20)
     assert verify("greenhouse", "acme", "") == ("success", 2)
     assert seen["board"].slug == "acme" and seen["board"].enabled is True

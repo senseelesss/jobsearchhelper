@@ -65,30 +65,18 @@ def austria_relevant(location: str) -> bool:
     return any(re.search(rf"\b{re.escape(term)}\b", value) for term in local + country)
 
 
-def default_board_verifier(client: Any = None, limit: int = 50) -> BoardVerifier | None:
-    """Verifier backed by ``job_radar.sources.ats``; ``None`` while it is unavailable."""
-    try:
-        from job_radar.companies import Company
-        from job_radar.sources import ats as ats_source
-    except ImportError:
-        return None
-    collect_board = getattr(ats_source, "collect_board", None)
-    if collect_board is None:
-        return None
+def default_board_verifier(client: Any = None, limit: int = 50) -> BoardVerifier:
+    """Verifier backed by the deterministic ATS connectors."""
+    from job_radar.companies import Company
+    from job_radar.sources import ats as ats_source
 
     def verify(ats: str, slug: str, instance: str = "") -> tuple[str, int]:
         from job_radar.http import HttpClient
 
         board = Company(name=slug, ats=ats, slug=slug, enabled=True, instance=instance)
-        batch = collect_board(client or HttpClient(15, 1, 1), board, limit=limit)
-        jobs = getattr(batch, "jobs", ()) or ()
-        count = sum(
-            austria_relevant(
-                str(job.get("location", "") if isinstance(job, dict) else getattr(job, "location", ""))
-            )
-            for job in jobs
-        )
-        return str(getattr(batch, "status", "failed")), count
+        batch = ats_source.collect_board(client or HttpClient(15, 1, 1), board, limit=limit)
+        count = sum(austria_relevant(job.location) for job in batch.jobs)
+        return batch.status, count
 
     return verify
 
