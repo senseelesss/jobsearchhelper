@@ -174,7 +174,8 @@ def create_app(
         telegram = LenientTelegram(deps.telegram)
         update_id = int(update["update_id"])
         with repository(deps) as repo:
-            if repo.claim_telegram_update(update_id, kind) == "done":
+            claimed = repo.claim_telegram_update(update_id, kind)
+            if claimed in {"done", "abandoned"}:
                 return "duplicate"
             try:
                 if kind == "callback_query":
@@ -186,7 +187,13 @@ def create_app(
                     outcome = "callback"
                 else:
                     outcome = _command(repo, telegram, config, deps, update["message"])
-            except Exception:
+            except Exception as error:
+                if claimed == "failed":
+                    # Second failure: stop Telegram's retries so later updates still flow.
+                    repo.finish_telegram_update(update_id, "abandoned")
+                    log_event("telegram_update", kind=kind, result="abandoned",
+                              error=error_label(error))
+                    return "abandoned"
                 repo.finish_telegram_update(update_id, "failed")
                 raise
             repo.finish_telegram_update(update_id, "done")

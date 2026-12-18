@@ -514,6 +514,27 @@ def test_webhook_checks_secret_and_chat_and_applies_exactly_once(harness):
     assert harness.telegram.answers == [("cb-1", "Applied"), ("cb-1", "Applied")]
 
 
+def test_webhook_failure_is_retried_once_then_abandoned(harness, monkeypatch):
+    from job_radar import telegram
+
+    key = seed_vacancy(harness)
+    client = harness.client()
+    hook = {"X-Telegram-Bot-Api-Secret-Token": HOOK}
+    calls = []
+
+    def broken(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("database hiccup")
+
+    monkeypatch.setattr(telegram, "process_callback", broken)
+    update = callback_update(21, f"applyjob:{key}")
+    assert client.post("/api/telegram", json=update, headers=hook).status_code == 500
+    second = client.post("/api/telegram", json=update, headers=hook)
+    assert second.status_code == 200 and second.json()["result"] == "abandoned"
+    third = client.post("/api/telegram", json=update, headers=hook)
+    assert third.json()["result"] == "duplicate" and len(calls) == 2
+
+
 def test_webhook_unconfigured_and_commands(tmp_path):
     assert Harness(tmp_path, telegram_webhook_secret="").client().post(
         "/api/telegram", json={"update_id": 1}
