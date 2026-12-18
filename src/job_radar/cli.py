@@ -170,6 +170,72 @@ def _daily(args, settings):
         raise SystemExit(1)
 
 
+def _ai_provider(settings, errors):
+    from job_radar.ai import OpenAIProvider
+    from job_radar.candidate import load_candidate_profile
+    from job_radar.errors import error_label
+
+    try:
+        profile = load_candidate_profile(settings.candidate_profile_path)
+        if not any(profile.get(key) for key in ("experience", "projects", "education")):
+            raise ValueError("Fill the private candidate profile before using AI agents")
+        if not settings.openai_api_key:
+            raise ValueError("OPENAI_API_KEY is not set")
+        provider = OpenAIProvider(
+            settings.openai_api_key, settings.openai_model,
+            timeout_seconds=settings.openai_timeout_seconds,
+            max_retries=settings.openai_max_retries,
+            max_output_tokens=settings.openai_max_output_tokens,
+            max_input_bytes=settings.openai_max_input_bytes,
+        )
+        return provider, profile
+    except Exception as error:
+        errors.append(f"AI configuration: {error_label(error)}")
+        return None, None
+
+
+def _crew(args, settings):
+    from job_radar.agents.crew import run_crew
+    from job_radar.telegram import TelegramApiClient
+
+    print("Starting agent crew...", flush=True)
+    errors = []
+    provider, profile = (None, None) if args.no_ai else _ai_provider(settings, errors)
+    telegram = None
+    if args.telegram:
+        if settings.telegram_bot_token and settings.telegram_chat_id:
+            telegram = TelegramApiClient(settings.telegram_bot_token)
+        else:
+            errors.append("Telegram configuration missing; run telegram-connect")
+
+    def replies():
+        from job_radar.agents.inbox import gmail_query
+        from job_radar.gmail import fetch_messages, gmail_service
+
+        if not settings.token_path.is_file():
+            raise RuntimeError("Authorize Gmail interactively with backfill first")
+        service = gmail_service(settings.credentials_path, settings.token_path, interactive=False)
+        return fetch_messages(service, gmail_query(args.inbox_days), limit=args.inbox_limit)
+
+    report = run_crew(
+        Path(args.database), provider=provider, profile=profile, telegram=telegram,
+        chat_id=settings.telegram_chat_id, fetch_replies=None if args.no_inbox else replies,
+        searches_path=Path(args.searches), output=Path(args.output),
+        writer_limit=args.writer_limit, writer_min_score=args.writer_min_score,
+        inbox_limit=args.inbox_limit, coach_force=args.coach_now,
+        coach_auto_add=args.coach_auto_add,
+        input_cost_per_million=settings.openai_input_cost_per_million,
+        output_cost_per_million=settings.openai_output_cost_per_million,
+        on_progress=lambda message: print(message, flush=True),
+    )
+    report["errors"] = errors + report["errors"]
+    if errors:
+        report["status"] = "partial"
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report["status"] != "success":
+        raise SystemExit(1)
+
+
 def _application_set(args):
     from job_radar.runner import RunLock
     path = Path(args.database)
@@ -748,6 +814,22 @@ def parser() -> argparse.ArgumentParser:
                        help="Retry failed scores only; same paid-call limit applies")
     daily.add_argument("--telegram", action="store_true", help="Send a daily digest to the configured chat")
     daily.add_argument("--import-xlsx", help="Import explicit status edits before collection")
+    crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach")
+    crew.add_argument("--database", default="data/mvp-v1-test.db")
+    crew.add_argument("--searches", default="data/searches.yaml")
+    crew.add_argument("--output", default="outputs/daily")
+    crew.add_argument("--writer-limit", type=int, choices=range(11), default=3, metavar="0..10")
+    crew.add_argument("--writer-min-score", type=int, choices=range(101), default=60,
+                      metavar="0..100")
+    crew.add_argument("--inbox-days", type=int, choices=range(1, 31), default=3, metavar="1..30")
+    crew.add_argument("--inbox-limit", type=int, choices=range(1, 201), default=50,
+                      metavar="1..200")
+    crew.add_argument("--no-inbox", action="store_true")
+    crew.add_argument("--no-ai", action="store_true", help="Rule-only agents, no paid calls")
+    crew.add_argument("--coach-now", action="store_true", help="Run the weekly coach now")
+    crew.add_argument("--coach-auto-add", action="store_true",
+                      help="Let the coach add suggested searches to the searches file")
+    crew.add_argument("--telegram", action="store_true")
     application = commands.add_parser("application-set")
     application.add_argument("key")
     application.add_argument("state")
@@ -827,6 +909,8 @@ def main() -> None:
         _telegram_connect(args, settings)
     elif args.command == "daily":
         _daily(args, settings)
+    elif args.command == "crew":
+        _crew(args, settings)
     elif args.command == "application-set":
         _application_set(args)
     elif args.command == "scrape":
