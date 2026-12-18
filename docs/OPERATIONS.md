@@ -128,6 +128,39 @@ Requests have configurable input/output/timeout/retry bounds in `.env.example`.
 Failed scores can retry after 24h within the daily call budget; use
 `--score-retry-failed` only for an explicit bounded retry of failed inputs.
 
+## Optional AI triage of review vacancies
+
+`--triage-limit N` (default 0 = off) adds a triage stage after screening and
+before scoring. At most N `review` vacancies with a full fetched description are
+classified (verdict, reason, confidence); `--triage-max-cost 0.05` caps the run's
+estimated triage cost. Results are cached per description/profile/model/prompt;
+failures keep the vacancy in `review` and retry after 24h. A medium/high-confidence
+`eligible` verdict lets the vacancy be scored and alerted like a rule-eligible one;
+a `rejected` verdict removes it from alerts but keeps it in Excel. Columns
+`triage_verdict`, `triage_reason` and `effective_status` appear in
+`vacancies.json` and `vacancies.xlsx`; `run_stage_history` gets a `triage` stage.
+
+```bash
+job-radar daily --no-email --triage-limit 5 --score-limit 3
+```
+
+## AI gateway and daily budget
+
+`OPENAI_BASE_URL` (optional) routes requests through an OpenAI-compatible gateway
+such as Vercel AI Gateway. `AI_DAILY_BUDGET_USD` (optional) is a hard limit on the
+day's recorded AI spend across `daily` and `crew`; once reached, scoring, triage,
+writer, coach and scout make no further provider calls that day and the report
+lists the budget stop. Spend is recorded in the `ai_spend_ledger` table.
+
+## Weekly scout for company boards
+
+`crew` runs a weekly scout when an AI provider is configured. It proposes
+Vienna/Austria employers with ATS slugs, verifies each board through the public
+ATS API and reports only live boards with Austria postings. Add `--scout-auto-add`
+to append them to `--companies data/companies.yaml` (≤5 per run, ≤100 total);
+`--scout-now` forces a run. The scout is skipped until the ATS source module is
+installed.
+
 ## Connect Telegram
 
 Create a bot with BotFather, open its chat and send `/start`. Configure only your

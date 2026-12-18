@@ -132,12 +132,19 @@ def _daily(args, settings):
         return fetch_messages(service, "newer_than:10d (from:jobalerts-noreply@linkedin.com OR from:donotreply@jobalert.indeed.com)", limit=args.email_limit)
     provider = None
     profile = None
-    if args.score_limit:
+    if args.score_limit or args.triage_limit:
         from job_radar.candidate import load_candidate_profile
         from job_radar.ai import OpenAIProvider
         try:
-            profile = load_candidate_profile(settings.candidate_profile_path)
-            if not any(profile.get(key) for key in ("experience", "projects", "education")):
+            try:
+                profile = load_candidate_profile(settings.candidate_profile_path)
+            except FileNotFoundError:
+                if args.score_limit:
+                    raise
+                profile = {}  # Triage alone falls back to the AGENTS.md target profile.
+            if args.score_limit and not any(
+                profile.get(key) for key in ("experience", "projects", "education")
+            ):
                 raise ValueError("Fill the private candidate profile before scoring")
             if settings.openai_api_key:
                 provider = OpenAIProvider(
@@ -146,6 +153,7 @@ def _daily(args, settings):
                     max_retries=settings.openai_max_retries,
                     max_output_tokens=settings.openai_max_output_tokens,
                     max_input_bytes=settings.openai_max_input_bytes,
+                    base_url=settings.openai_base_url or None,
                 )
         except Exception as error:
             initial_errors.append(f"Scoring configuration: {error_label(error)}")
@@ -164,6 +172,9 @@ def _daily(args, settings):
         on_progress=lambda message: print(message, flush=True),
         initial_errors=initial_errors,
         score_retry_failed=args.score_retry_failed,
+        triage_limit=args.triage_limit,
+        triage_max_cost_usd=args.triage_max_cost,
+        ai_daily_budget_usd=settings.ai_daily_budget_usd,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] != "success":
@@ -187,6 +198,7 @@ def _ai_provider(settings, errors):
             max_retries=settings.openai_max_retries,
             max_output_tokens=settings.openai_max_output_tokens,
             max_input_bytes=settings.openai_max_input_bytes,
+            base_url=settings.openai_base_url or None,
         )
         return provider, profile
     except Exception as error:
@@ -217,6 +229,12 @@ def _crew(args, settings):
         service = gmail_service(settings.credentials_path, settings.token_path, interactive=False)
         return fetch_messages(service, gmail_query(args.inbox_days), limit=args.inbox_limit)
 
+    verifier = None
+    if provider is not None:
+        from job_radar.agents.scout import default_board_verifier
+
+        verifier = default_board_verifier()
+
     report = run_crew(
         Path(args.database), provider=provider, profile=profile, telegram=telegram,
         chat_id=settings.telegram_chat_id, fetch_replies=None if args.no_inbox else replies,
@@ -224,6 +242,9 @@ def _crew(args, settings):
         writer_limit=args.writer_limit, writer_min_score=args.writer_min_score,
         inbox_limit=args.inbox_limit, coach_force=args.coach_now,
         coach_auto_add=args.coach_auto_add,
+        companies_path=Path(args.companies), verify_board=verifier,
+        scout_force=args.scout_now, scout_auto_add=args.scout_auto_add,
+        scout_max_new=args.scout_max_new, ai_daily_budget_usd=settings.ai_daily_budget_usd,
         input_cost_per_million=settings.openai_input_cost_per_million,
         output_cost_per_million=settings.openai_output_cost_per_million,
         on_progress=lambda message: print(message, flush=True),
@@ -455,6 +476,7 @@ def _score(args: argparse.Namespace, settings: Settings) -> None:
             OpenAIProvider(
                 api_key=settings.openai_api_key,
                 model=settings.openai_model,
+                base_url=settings.openai_base_url or None,
             ),
             profile,
             only=None if args.all_active else args.only,
@@ -499,6 +521,7 @@ def _draft(args: argparse.Namespace, settings: Settings) -> None:
             OpenAIProvider(
                 api_key=settings.openai_api_key,
                 model=settings.openai_model,
+                base_url=settings.openai_base_url or None,
             ),
             load_candidate_profile(settings.candidate_profile_path),
             recommendations=recommendations,
@@ -726,7 +749,10 @@ def _run(args: argparse.Namespace, settings: Settings) -> None:
         return fetch_messages(service, query)
 
     provider = (
-        OpenAIProvider(settings.openai_api_key, settings.openai_model)
+        OpenAIProvider(
+            settings.openai_api_key, settings.openai_model,
+            base_url=settings.openai_base_url or None,
+        )
         if settings.openai_api_key and not args.dry_run
         else None
     )
@@ -812,9 +838,13 @@ def parser() -> argparse.ArgumentParser:
     daily.add_argument("--score-limit", type=int, choices=range(26), default=0, metavar="0..25")
     daily.add_argument("--score-retry-failed", action="store_true",
                        help="Retry failed scores only; same paid-call limit applies")
+    daily.add_argument("--triage-limit", type=int, choices=range(51), default=0, metavar="0..50",
+                       help="AI triage of at most N review vacancies with full descriptions")
+    daily.add_argument("--triage-max-cost", type=float, default=0.05,
+                       help="Per-run triage cost cap in USD (default 0.05)")
     daily.add_argument("--telegram", action="store_true", help="Send a daily digest to the configured chat")
     daily.add_argument("--import-xlsx", help="Import explicit status edits before collection")
-    crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach")
+    crew = commands.add_parser("crew", help="Run AI agents: writer, inbox, coach, scout")
     crew.add_argument("--database", default="data/mvp-v1-test.db")
     crew.add_argument("--searches", default="data/searches.yaml")
     crew.add_argument("--output", default="outputs/daily")
@@ -829,6 +859,13 @@ def parser() -> argparse.ArgumentParser:
     crew.add_argument("--coach-now", action="store_true", help="Run the weekly coach now")
     crew.add_argument("--coach-auto-add", action="store_true",
                       help="Let the coach add suggested searches to the searches file")
+    crew.add_argument("--companies", default="data/companies.yaml",
+                      help="Company ATS watchlist the scout may extend")
+    crew.add_argument("--scout-now", action="store_true", help="Run the weekly scout now")
+    crew.add_argument("--scout-auto-add", action="store_true",
+                      help="Let the scout append verified boards to the companies file")
+    crew.add_argument("--scout-max-new", type=int, choices=range(1, 11), default=5,
+                      metavar="1..10")
     crew.add_argument("--telegram", action="store_true")
     application = commands.add_parser("application-set")
     application.add_argument("key")

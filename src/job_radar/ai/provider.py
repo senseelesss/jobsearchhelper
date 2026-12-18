@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from job_radar.application_models import ApplicationDraftContent, JobScore
+    from job_radar.application_models import ApplicationDraftContent, JobScore, TriageResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +28,22 @@ class DraftProviderResult:
     response_id: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class TriageProviderResult:
+    # Agents re-validate ``result``; a dict or JSON string is accepted too.
+    result: TriageResult | dict[str, Any] | str
+    usage: TokenUsage
+    response_id: str = ""
+
+
 class AIProvider(Protocol):
+    """Scoring/draft protocol.
+
+    Optional agent methods (duck-typed, checked with ``hasattr``):
+    ``advise(payload)``, ``triage(target_profile, vacancy) -> TriageProviderResult``
+    and ``propose_companies(payload) -> (ScoutProposals, TokenUsage)``.
+    """
+
     model: str
 
     def score(

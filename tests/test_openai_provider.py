@@ -94,3 +94,64 @@ def test_oversize_ai_input_is_rejected_before_request():
     with pytest.raises(ValueError, match="byte limit"):
         provider.score({"facts": "x" * 2000}, vacancy(), False)
     assert responses.calls == []
+
+
+def test_openai_provider_accepts_gateway_base_url() -> None:
+    gateway = OpenAIProvider("test-key", "openai/gpt-test", base_url="https://gateway.example/v1")
+    default = OpenAIProvider("test-key", "gpt-test")
+    assert str(gateway.client.base_url).rstrip("/") == "https://gateway.example/v1"
+    assert "api.openai.com" in str(default.client.base_url)
+
+
+def test_openai_provider_triage_and_scout_use_structured_formats() -> None:
+    from job_radar.ai.prompts import SCOUT_SYSTEM_PROMPT, TRIAGE_SYSTEM_PROMPT
+    from job_radar.application_models import ScoutProposals, TriageResult
+
+    outputs = {
+        TriageResult: TriageResult(
+            junior_friendly=True, required_years=None, german_required="none",
+            hours="student", location_ok=True, verdict="eligible", reason="Fits.",
+            confidence="high",
+        ),
+        ScoutProposals: ScoutProposals(companies=[]),
+    }
+
+    class Responses:
+        calls: list = []
+
+        def parse(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                id="resp_1", output_parsed=outputs[kwargs["text_format"]],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15),
+            )
+
+    responses = Responses()
+    provider = OpenAIProvider("k", "m", client=SimpleNamespace(responses=responses))
+    triage = provider.triage({"location": "Vienna"}, {"title": "Werkstudent"})
+    proposals, usage = provider.propose_companies({"max_companies": 3})
+    assert triage.result.verdict == "eligible" and triage.usage.total_tokens == 15
+    assert proposals.companies == [] and usage.input_tokens == 10
+    assert responses.calls[0]["input"][0]["content"] == TRIAGE_SYSTEM_PROMPT
+    assert responses.calls[1]["input"][0]["content"] == SCOUT_SYSTEM_PROMPT
+    assert all(call["store"] is False for call in responses.calls)
+
+
+def test_settings_read_gateway_url_and_optional_budget(monkeypatch, tmp_path) -> None:
+    import pytest
+
+    from job_radar.config import Settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AI_DAILY_BUDGET_USD", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    defaults = Settings.from_env()
+    assert defaults.openai_base_url == "" and defaults.ai_daily_budget_usd is None
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://ai-gateway.vercel.sh/v1")
+    monkeypatch.setenv("AI_DAILY_BUDGET_USD", "0.25")
+    configured = Settings.from_env()
+    assert configured.openai_base_url == "https://ai-gateway.vercel.sh/v1"
+    assert configured.ai_daily_budget_usd == 0.25
+    monkeypatch.setenv("AI_DAILY_BUDGET_USD", "-1")
+    with pytest.raises(ValueError):
+        Settings.from_env()
