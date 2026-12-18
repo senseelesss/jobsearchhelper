@@ -32,6 +32,12 @@ in Gmail and updates application states, and a weekly coach that reports the
 funnel and adds new searches. On macOS, `deploy/macos/install.sh` installs both
 as LaunchAgents. See [Agent crew and autopilot](docs/AGENT_CREW.md).
 
+Optional AI triage (`daily --triage-limit N`) gives `review` vacancies with a full
+description a validated, cached verdict before scoring; a weekly scout
+(`crew`) proposes company ATS boards and adds only verified ones with
+`--scout-auto-add`. `OPENAI_BASE_URL` enables an OpenAI-compatible gateway such as
+Vercel AI Gateway, and `AI_DAILY_BUDGET_USD` caps the day's AI spend.
+
 ## Architecture update — 2026-11-04
 
 The current implementation includes screening, enrichment, AI scoring, drafts,
@@ -245,6 +251,9 @@ OPENAI_API_KEY=...
 OPENAI_MODEL=gpt-5.4-nano
 OPENAI_INPUT_COST_PER_MILLION=0.20
 OPENAI_OUTPUT_COST_PER_MILLION=1.25
+# optional
+OPENAI_BASE_URL=https://ai-gateway.vercel.sh/v1
+AI_DAILY_BUDGET_USD=0.50
 ```
 
 The model and prices are environment settings so they can be updated together.

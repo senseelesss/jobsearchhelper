@@ -3,7 +3,22 @@
 As of 2026-11-05. This file records observed results separately from the target
 architecture. No claim of full unattended V1 completion is made.
 
-## Production launch checkpoint — 2026-11-05
+## M3 triage + M4 company scout — 2026-12-18
+
+Implemented with fake providers only (no paid AI, network or Telegram calls):
+`agents/triage.py` (review rows with full description → validated `TriageResult`,
+cache `triage_results`, per-run call/cost caps, 24h failure cooldown,
+`effective_status` that never promotes hard-rule or expired rows),
+`daily --triage-limit/--triage-max-cost` with a `triage` run stage, triage columns
+in JSON/Excel and digest; `agents/scout.py` (weekly proposals, deterministic
+`verify_board` checks, atomic capped `--scout-auto-add` to the companies YAML,
+report + Telegram via outbox) wired into `crew`; optional `OPENAI_BASE_URL`;
+`ai_spend_ledger` with the `AI_DAILY_BUDGET_USD` guard for daily and crew.
+Observed: **217 tests passed** (189 before, +28 new) and Ruff passed. Not yet
+verified live: real triage quality/cost, scout proposals against the real ATS
+module (`job_radar.sources.ats`, built in parallel), Postgres execution of the
+new tables.
+
 
 Minimal hardening adds cross-day vacancy alert identities, isolated score/config
 failures, noninteractive Gmail, bounded AI input/output/timeout/retries, safe

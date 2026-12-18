@@ -24,6 +24,10 @@ class Settings:
     openai_max_retries: int = 0
     openai_max_output_tokens: int = 1200
     openai_max_input_bytes: int = 48000
+    # Optional OpenAI-compatible endpoint, e.g. Vercel AI Gateway; empty = api.openai.com.
+    openai_base_url: str = ""
+    # Hard daily AI spend limit across daily/crew agents; None = no extra limit.
+    ai_daily_budget_usd: float | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -62,4 +66,16 @@ class Settings:
             openai_max_retries=int(os.getenv("OPENAI_MAX_RETRIES", "0")),
             openai_max_output_tokens=int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "1200")),
             openai_max_input_bytes=int(os.getenv("OPENAI_MAX_INPUT_BYTES", "48000")),
+            openai_base_url=os.getenv("OPENAI_BASE_URL", "").strip(),
+            ai_daily_budget_usd=_optional_float(os.getenv("AI_DAILY_BUDGET_USD", "")),
         )
+
+
+def _optional_float(value: str) -> float | None:
+    value = value.strip()
+    if not value:
+        return None
+    number = float(value)
+    if number < 0:
+        raise ValueError("AI_DAILY_BUDGET_USD must not be negative")
+    return number

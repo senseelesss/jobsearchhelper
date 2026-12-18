@@ -1,4 +1,4 @@
-"""Run the agent crew after ``daily``: writer → inbox → coach, each isolated."""
+"""Run the agent crew after ``daily``: writer → inbox → coach → scout, each isolated."""
 
 import json
 from dataclasses import asdict
@@ -27,11 +27,20 @@ def run_crew(
     input_cost_per_million=0,
     output_cost_per_million=0,
     on_progress=None,
+    companies_path: Path | None = None,
+    verify_board=None,
+    scout_every_days=7,
+    scout_force=False,
+    scout_auto_add=False,
+    scout_max_new=5,
+    ai_daily_budget_usd=None,
 ):
     from job_radar.agents.coach import coach_agent
     from job_radar.agents.inbox import inbox_agent
     from job_radar.agents.outbox import ensure_schema
+    from job_radar.agents.scout import scout_agent
     from job_radar.agents.writer import writer_agent
+    from job_radar.ai.budget import budgeted
     from job_radar.runner import RunLock
     from job_radar.storage import JobRepository
 
@@ -45,6 +54,11 @@ def run_crew(
         JobRepository(database) as repository,
     ):
         ensure_schema(repository)
+        # Spend ledger + optional hard daily budget for every paid agent call.
+        provider = budgeted(
+            provider, repository, ai_daily_budget_usd,
+            input_cost_per_million, output_cost_per_million,
+        )
         if provider is not None and profile:
             progress(f"Writer agent: up to {writer_limit} cover letters...")
             try:
@@ -88,6 +102,23 @@ def run_crew(
             report["errors"] += result.errors
         except Exception as error:
             report["errors"].append(f"Coach: {error_label(error)}")
+        if provider is not None:
+            progress("Scout agent...")
+            try:
+                result = scout_agent(
+                    repository, provider, profile, verify_board=verify_board,
+                    companies_path=companies_path, telegram=telegram, chat_id=chat_id,
+                    auto_add=scout_auto_add, max_new=scout_max_new,
+                    every_days=scout_every_days, force=scout_force,
+                    input_cost_per_million=input_cost_per_million,
+                    output_cost_per_million=output_cost_per_million,
+                )
+                report["scout"] = asdict(result)
+                report["errors"] += result.errors
+            except Exception as error:
+                report["errors"].append(f"Scout: {error_label(error)}")
+        else:
+            report["scout"] = "disabled (no AI provider)"
     report["status"] = "partial" if report["errors"] else "success"
     output.mkdir(parents=True, exist_ok=True)
     path = output / "crew-report.json"

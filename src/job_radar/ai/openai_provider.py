@@ -3,10 +3,12 @@ from typing import Any
 
 from openai import OpenAI
 
+from job_radar.ai.prompts import SCOUT_SYSTEM_PROMPT, TRIAGE_SYSTEM_PROMPT
 from job_radar.ai.provider import (
     DraftProviderResult,
     ScoreProviderResult,
     TokenUsage,
+    TriageProviderResult,
 )
 from job_radar.application_models import ApplicationDraftContent, JobScore
 
@@ -89,6 +91,7 @@ class OpenAIProvider:
         max_retries: int = 0,
         max_output_tokens: int = 1200,
         max_input_bytes: int = 48000,
+        base_url: str | None = None,
     ) -> None:
         if not (1 <= timeout_seconds <= 120 and 0 <= max_retries <= 2
                 and 256 <= max_output_tokens <= 4096 and 1024 <= max_input_bytes <= 100000):
@@ -96,7 +99,13 @@ class OpenAIProvider:
         self.model = model
         self.max_output_tokens = max_output_tokens
         self.max_input_bytes = max_input_bytes
-        self.client = client or OpenAI(api_key=api_key, timeout=timeout_seconds, max_retries=max_retries)
+        # base_url lets an OpenAI-compatible gateway (e.g. Vercel AI Gateway) serve requests.
+        self.client = client or OpenAI(
+            api_key=api_key,
+            timeout=timeout_seconds,
+            max_retries=max_retries,
+            base_url=base_url or None,
+        )
 
     def _encode(self, payload):
         value = json.dumps(payload, ensure_ascii=False)
@@ -186,6 +195,51 @@ class OpenAIProvider:
         if advice is None:
             raise RuntimeError("OpenAI response did not contain structured advice")
         return advice, _usage(response)
+
+    def triage(
+        self, target_profile: dict[str, Any], vacancy: dict[str, Any]
+    ) -> TriageProviderResult:
+        from job_radar.application_models import TriageResult
+
+        response = self.client.responses.parse(
+            model=self.model,
+            input=[
+                {"role": "system", "content": TRIAGE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": self._encode(
+                        {"target_profile": target_profile, "vacancy": vacancy}
+                    ),
+                },
+            ],
+            text_format=TriageResult,
+            max_output_tokens=self.max_output_tokens,
+            store=False,
+        )
+        if response.output_parsed is None:
+            raise RuntimeError("OpenAI response did not contain a structured triage")
+        return TriageProviderResult(
+            result=response.output_parsed,
+            usage=_usage(response),
+            response_id=str(getattr(response, "id", "") or ""),
+        )
+
+    def propose_companies(self, payload: dict[str, Any]) -> tuple[Any, TokenUsage]:
+        from job_radar.application_models import ScoutProposals
+
+        response = self.client.responses.parse(
+            model=self.model,
+            input=[
+                {"role": "system", "content": SCOUT_SYSTEM_PROMPT},
+                {"role": "user", "content": self._encode(payload)},
+            ],
+            text_format=ScoutProposals,
+            max_output_tokens=self.max_output_tokens,
+            store=False,
+        )
+        if response.output_parsed is None:
+            raise RuntimeError("OpenAI response did not contain structured proposals")
+        return response.output_parsed, _usage(response)
 
     def _draft_request(
         self, system_prompt: str, payload: dict[str, Any]
